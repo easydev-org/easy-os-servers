@@ -177,17 +177,17 @@ pub extern "C" fn _start() -> ! {
     let mut waits = 0u32;
     while waits < 4 {
         waits += 1;
-        // Diagnostic-tolerant drain: briefly wait for the IRQ, then poll the used
-        // ring regardless (so an already-posted or missed-IRQ event is still read).
-        if gsi_valid {
-            let _ = e::wait_notify(notif_irq);
-        }
-        // bounded poll so a missed notification doesn't lose the event
+        // Poll the used ring FIRST (primary), so a broken/absent IRQ never blocks
+        // us from reading a device event. Only if nothing appears do we briefly
+        // wait on the IRQ notification (to yield the CPU), then poll again.
         let mut poll = 0u32;
-        while poll < 5_000_000 {
+        while poll < 20_000_000 {
             let uu = unsafe { used.add(1).read_volatile() };
             if uu != last_used { break; }
             poll += 1;
+        }
+        if unsafe { used.add(1).read_volatile() } == last_used && gsi_valid {
+            let _ = e::wait_notify(notif_irq); // yield until IRQ (best-effort)
         }
         let u = unsafe { used.add(1).read_volatile() };
         while last_used != u {
