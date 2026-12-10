@@ -252,7 +252,7 @@ pub extern "C" fn _start() -> ! {
     let sec = ctl((1 << 1) | (1 << 7), sec_msr);        // enable EPT + unrestricted guest (32-bit prot, PG=0)
     let sec = (sec | must_be_set(sec_msr)) & may_be_set(sec_msr);
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
-    let pin = (ctl(1 << 0, pin_msr) | must_be_set(pin_msr)) & may_be_set(pin_msr);
+    let pin = (ctl(1 << 0, pin_msr) | must_be_set(pin_msr)) & may_be_set(pin_msr); // external interrupt
     let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
     let ent = ctl((1 << 9) | (1 << 15), entry_msr); // IA-32e
 
@@ -383,6 +383,8 @@ pub extern "C" fn _start() -> ! {
     let mut n = 0u32;
     let mut exit_ring = [0u64; 24];
     let mut spin_log = 0u64;
+    let mut tsc_base = 0u64;
+    let mut cnt_a = 0u32; let mut cnt_1f = 0u32; let mut cnt_20 = 0u32; let mut cnt_30 = 0u32; let mut cnt_48 = 0u32; let mut cnt_12 = 0u32; let mut cnt_oth = 0u32;
     let mut exit_idx = 0usize;
     let mut ring = [0u64; 512];
     let mut ridx = 0usize;
@@ -402,6 +404,7 @@ pub extern "C" fn _start() -> ! {
             break;
         }
         let rip = e::vcpu_vmread(slot, 0x681e);
+        match reason { 10=>{cnt_a+=1;} 31=>{cnt_1f+=1;} 32=>{cnt_20+=1;} 30=>{cnt_30+=1;} 48=>{cnt_48+=1;} 12=>{cnt_12+=1;} _=>{cnt_oth+=1;} }
         match reason {
             10 => {
                 // CPUID: leaf=EAX, subleaf=ECX (captured pre-exec). Run cpuid on the
@@ -428,12 +431,16 @@ pub extern "C" fn _start() -> ! {
             }
             31 => {
                 let msr = e::vcpu_getgpr(slot, RCX) as u32;
-                if msr == 0x1b && spin_log < 3 {
-                    spin_log += 1;
-                    e::log(0xC300u64 | (((spin_log as u64) & 0xffff) << 16));
-                    e::log(0xC301u64 | ((rip & 0xffff) << 16)); e::log(0xC302 | (((rip>>16)&0xffff)<<16)); e::log(0xC303 | (((rip>>32)&0xffff)<<16)); e::log(0xC304 | (((rip>>48)&0xffff)<<16));
-                }
-                let val = e::msr_read(msr);
+                let val = match msr {
+                    0x10 => { // TSC: return an advancing counter so delay/time loops progress
+                        tsc_base = tsc_base.wrapping_add(1000);
+                        tsc_base
+                    }
+                    0x1b => { // IA32_APIC_BASE: report xAPIC enabled at 0xFEE00000
+                        0x0000_0000_fee0_0900u64
+                    }
+                    _ => e::msr_read(msr),
+                };
                 e::vcpu_setgpr(slot, RAX, val & 0xffff_ffff);
                 e::vcpu_setgpr(slot, RDX, (val >> 32) & 0xffff_ffff);
                 e::vcpu_vmwrite(slot, 0x681e, rip + 2);
@@ -682,6 +689,11 @@ pub extern "C" fn _start() -> ! {
                 e::log(0xDE98u64 | (48u64 << 16));
                 break;
             }
+            52 => {
+                // Preemption timer expired: log rip once-in-a-while to see where we're stuck.
+                if cnt_oth < 8 { cnt_oth += 1; e::log(0xC500u64 | ((rip & 0xffff) << 16)); e::log(0xC501 | (((rip>>16)&0xffff)<<16)); e::log(0xC502 | (((rip>>32)&0xffff)<<16)); e::log(0xC503 | (((rip>>48)&0xffff)<<16)); }
+                e::vcpu_vmwrite(slot, 0x482e, 0x200000);
+            }
             _ => { e::log(0xDE98u64 | (((reason & 0xffff) as u64) << 16)); break; }
         }
     }
@@ -698,6 +710,14 @@ pub extern "C" fn _start() -> ! {
     }
 
     let _ = hlt;
+    e::log(0xC400u64 | (((cnt_a as u64)&0xffff)<<16));
+    e::log(0xC401u64 | (((cnt_1f as u64)&0xffff)<<16));
+    e::log(0xC402u64 | (((cnt_20 as u64)&0xffff)<<16));
+    e::log(0xC403u64 | (((cnt_30 as u64)&0xffff)<<16));
+    e::log(0xC404u64 | (((cnt_48 as u64)&0xffff)<<16));
+    e::log(0xC405u64 | (((cnt_12 as u64)&0xffff)<<16));
+    e::log(0xC406u64 | (((cnt_oth as u64)&0xffff)<<16));
+    e::log(0xC407u64 | (((n as u64)&0xffff)<<16));
     e::log(0xC200u64 | (((exit_idx as u64) & 0xffff) << 16));
     for k in 0..16usize {
         if exit_idx >= 16 {
