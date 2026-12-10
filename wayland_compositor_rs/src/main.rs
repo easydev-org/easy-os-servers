@@ -24,8 +24,8 @@ const CLIENT_EP: u64 = 100;
 const FB_SLOT: usize = 1;
 // Notification (SEND) to signal the GPU/display driver that a new frame is ready.
 const FB_NOTIF_SLOT: usize = 2;
-const INPUT_EVENT_SLOT: usize = 8; // shared input-event ring from the input driver
-const INPUT_NOTIF_SLOT: usize = 9; // Notification (RECV): "input event ready"
+const INPUT_EVENT_SLOT: usize = 4; // shared input-event ring from the input driver
+const INPUT_NOTIF_SLOT: usize = 5; // Notification (RECV): "input event ready"
 const FB_W: i32 = 1920;
 const FB_H: i32 = 1080;
 
