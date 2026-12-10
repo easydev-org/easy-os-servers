@@ -319,7 +319,7 @@ pub extern "C" fn _start() -> ! {
     // deliberately clear VMXE, which would #GP. Make bit13 host-owned via the
     // CR4 guest/host mask + read-shadow so the guest can't clear it: effective
     // CR4 = (guest_cr4 & ~mask) | (host_cr4 & mask), and host CR4 has VMXE set.
-    ok &= e::vcpu_vmwrite(slot, CTL_CR4_MASK, 1 << 13); // host-own VMXE (bzImage/Linux clears it)
+    ok &= e::vcpu_vmwrite(slot, CTL_CR4_MASK, 1 << 13); // host-own VMXE
     ok &= e::vcpu_vmwrite(slot, 0x6006, 0); // CTL_CR4_SHADOW = 0
     // Guest CR3 = guest PML4 GPA (0x4000); EPT translates it to rgn_pa+0x4000.
     ok &= e::vcpu_vmwrite(slot, GUEST_CR3, G_PML4 as u64); // guest PML4 GPA (EPT translates)
