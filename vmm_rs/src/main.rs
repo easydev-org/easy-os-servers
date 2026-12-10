@@ -117,10 +117,12 @@ pub extern "C" fn _start() -> ! {
     if rgn_pa == 0 || rgn_pa == u64::MAX { e::log(FAIL | (2 << 16)); e::exit(1); }
 
     // Fixed-offset layout within the region.
-    const EPT_PML4: usize = 0x0000;
-    const EPT_PDPT: usize = 0x1000;
-    const EPT_PD:   usize = 0x2000;
-    const EPT_PT:   usize = 0x3000;
+    // EPT structures live at the TOP of the region (0x7F00000 = 127 MiB), far
+    // from Linux-usable RAM (~1..127 MiB) so Linux writes never corrupt them.
+    const EPT_PML4: usize = 0x7F00000;
+    const EPT_PDPT: usize = 0x7F01000;
+    const EPT_PD:   usize = 0x7F02000;
+    const EPT_PT:   usize = 0x7F03000;
     const G_PML4:   usize = 0x4000;
     const G_PDPT:   usize = 0x5000;
     const G_PD:     usize = 0x6000;
@@ -135,11 +137,11 @@ pub extern "C" fn _start() -> ! {
         // so the PD needs 8 entries -> 8 PTs to span 16 MiB. PTs are 8 consecutive
         // pages at EPT_PT.. (the guest is 32-bit PG=0 here, so guest page tables
         // aren't used and this region space is free). ---
-        const REGION_PAGES: usize = 16384; // 64 MiB guest RAM
+        const REGION_PAGES: usize = 32768; // 128 MiB guest RAM
         wr(rgn_va + EPT_PML4, (rgn_pa + EPT_PDPT as u64) | EPT_R | EPT_W | EPT_X);
         wr(rgn_va + EPT_PDPT, (rgn_pa + EPT_PD as u64) | EPT_R | EPT_W | EPT_X);
         let pt_base_off = EPT_PT; // 0x3000
-        for pdi in 0..32usize {
+        for pdi in 0..64usize {
             let pt_off = pt_base_off + pdi * 0x1000;
             wr(rgn_va + EPT_PD + pdi * 8, (rgn_pa + pt_off as u64) | EPT_R | EPT_W | EPT_X);
         }
@@ -206,7 +208,7 @@ pub extern "C" fn _start() -> ! {
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
     let pin = (ctl(1 << 0, pin_msr) | must_be_set(pin_msr)) & may_be_set(pin_msr);
     let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
-    let ent = ctl(0, entry_msr);                        // 32-bit guest (no IA-32e)
+    let ent = ctl(1 << 15, entry_msr);                  // load IA-32_EFER on entry (guest does its own 32->64 transition)
 
     let mut ok = true;
     ok &= e::vcpu_vmwrite(slot, CTL_PIN, pin as u64);
@@ -285,11 +287,22 @@ pub extern "C" fn _start() -> ! {
     // itself in VMX operation, and nested_guest_cr4_valid requires
     // VMXON_CR4_ALWAYSON = X86_CR4_VMXE (bit13) to be SET. Omitting VMXE is exactly
     // what caused reason 33 (kvm_nested_vmenter_failed: !nested_guest_cr4_valid).
-    let cr4v = 1u64 << 13; // VMXE only (no paging in 32-bit prot)
+    let cr4v = 1u64 << 13; // VMXE (nested KVM requires it always set for L2)
     ok &= e::vcpu_vmwrite(slot, GUEST_CR4, cr4v);
-    ok &= e::vcpu_vmwrite(slot, CTL_CR4_MASK, 0);
+    // Nested KVM requires L2's CR4.VMXE (bit13) to be permanently set
+    // (nested_guest_cr4_valid). Linux's own CR4 writes (e.g. `and 0x1060; mov cr4`)
+    // deliberately clear VMXE, which would #GP. Make bit13 host-owned via the
+    // CR4 guest/host mask + read-shadow so the guest can't clear it: effective
+    // CR4 = (guest_cr4 & ~mask) | (host_cr4 & mask), and host CR4 has VMXE set.
+    ok &= e::vcpu_vmwrite(slot, CTL_CR4_MASK, 1 << 13);
+    ok &= e::vcpu_vmwrite(slot, 0x6006, 0); // CTL_CR4_SHADOW: guest sees VMXE=0; its CR4 writes (VMXE=0) match shadow -> NOT reflected to us, KVM handles internally while keeping VMXE (host-owned, mask bit13)
     // Guest CR3 = guest PML4 GPA (0x4000); EPT translates it to rgn_pa+0x4000.
     ok &= e::vcpu_vmwrite(slot, GUEST_CR3, G_PML4 as u64); // guest PML4 GPA (EPT translates)
+    // Exception bitmap: trap #DE(0), #UD(6), #GP(13), #PF(14) and #AC(17) so a guest
+    // fault reaches us as reason 0 with the vector (instead of silently triple-
+    // faulting), letting us see what Linux trips on. We re-inject it afterwards.
+    let exc_bitmap: u32 = (1 << 0) | (1 << 6) | (1 << 13) | (1 << 14) | (1 << 17);
+    ok &= e::vcpu_vmwrite(slot, 0x4004, exc_bitmap as u64); // CTL_EXCEPTION_BITMAP
     // EFER: LME=1 and LMA=1. With the "IA-32e mode guest" entry control set, the
     // guest-state EFER.LMA must be 1 (SDM 26.3.1.4) — LMA=0 is invalid guest state.
     ok &= e::vcpu_vmwrite(slot, 0x2806, 0); // EFER: 0 (not long mode)
@@ -320,38 +333,135 @@ pub extern "C" fn _start() -> ! {
     e::log(0xDEA0u64 | (((b0 as u64) & 0xffff) << 16));
     e::log(0xDEA1u64 | ((((b0 as u64) >> 16) & 0xffff) << 16));
 
-    // Run many exits: Linux's early boot does serial OUTs (forwarded to host by KVM
-    // when IO-exiting is off) and other I/O. Keep resuming until it HLTs/parks.
+    // ---- Exit-dispatch loop: ALL policy lives here (NOVA-style). The kernel only
+    // entered the guest, captured GPRs + exit reason + qual, and returned. We read
+    // guest state, decide what to do, set guest GPRs / VMCS fields, and resume. ----
+    // GPR indices (Intel order used by the get/set syscalls):
+    const RAX: u64 = 0; const RCX: u64 = 1; const RDX: u64 = 2; const RBX: u64 = 3;
     let mut n = 0u32;
-    for _ in 0..3000 {
+    let mut hlt = false;
+    for _ in 0..6000 {
         let reason = e::vcpu_run(slot);
         n += 1;
-        let grip = e::vcpu_vmread(slot, 0x681e);
-        let grsp = e::vcpu_vmread(slot, 0x681c); // GUEST_RSP
-        let full = e::vcpu_exitinfo(slot, 0);
-        e::log(0xDE60u64 | (((reason & 0xffff) & 0xff) << 16));
-        e::log(0xDE61u64 | ((grip & 0xffff) << 16));
-        e::log(0xDE62u64 | (((grip >> 16) & 0xffff) << 16));
-        e::log(0xDE63u64 | ((grsp & 0xffff) << 16));      // rsp lo
-        e::log(0xDE64u64 | (((grsp >> 16) & 0xffff) << 16)); // rsp hi
-        e::log(0xDE65u64 | ((full & 0xffff) << 16));      // full reason
-        if reason == 10 && n <= 1 {
-            // CPUID exit: log guest RAX/RCX (leaf inputs) once to see if readable.
-            e::log(0xDEA2u64 | ((e::vcpu_exitinfo(slot, 6) & 0xffff) << 16)); // rax lo
-            e::log(0xDEA3u64 | (((e::vcpu_exitinfo(slot, 6) >> 16) & 0xffff) << 16));
-            e::log(0xDEA4u64 | ((e::vcpu_exitinfo(slot, 9) & 0xffff) << 16)); // rcx lo
-            e::log(0xDEA5u64 | ((e::vcpu_exitinfo(slot, 11) & 0xffff) << 16)); // guest RSI lo16 (probe 0xDEADBEEF)
-            e::log(0xDEA6u64 | ((e::vcpu_exitinfo(slot, 12) & 0xffff) << 16)); // guest RDI lo16 (probe 0xCAFEBABE)
-            e::log(0xDEA7u64 | ((e::vcpu_exitinfo(slot, 13) & 0xffff) << 16)); // guest RBP lo16 (probe 0x12345678)
+        if reason == 0xFFFF || reason == u64::MAX {
+            // VM-entry failed: report the VM-instruction-error (in exit_qual).
+            // VM-entry failed. exitinfo(0) holds the VM-instruction-error stashed by
+            // the trampoline (mechanism). Report it.
+            let ie = e::vcpu_exitinfo(slot, 0);
+            e::log(0xDEFFu64 | ((ie & 0xffff) << 16));
+            break;
         }
-        if reason == u64::MAX { break; }
-        if reason == 12 || reason == 2 { break; } // HLT / triple fault
-        // Advance RIP past the faulting instruction for non-HLT exits so we progress.
-        if reason == 30 {
-            let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 1 } else { l } };
-            e::vcpu_vmwrite(slot, 0x681e, grip + ilen);
+        let rip = e::vcpu_vmread(slot, 0x681e); // GUEST_RIP (after the exiting insn)
+        match reason {
+            10 => {
+                // CPUID: leaf=EAX, subleaf=ECX (captured pre-exec). Run cpuid on the
+                // host in ring 3, write EAX/EBX/ECX/EDX back, advance RIP by 2.
+                let leaf = e::vcpu_getgpr(slot, RAX) as u32;
+                let sub  = e::vcpu_getgpr(slot, RCX) as u32;
+                let (a,b,c,d): (u32,u32,u32,u32);
+                unsafe { core::arch::asm!("push rbx","cpuid","mov {ebx:e},ebx","pop rbx",
+                    inout("eax") leaf => a, inout("ecx") sub => c, ebx = out(reg) b, out("edx") d); }
+                e::vcpu_setgpr(slot, RAX, a as u64);
+                e::vcpu_setgpr(slot, RBX, b as u64);
+                e::vcpu_setgpr(slot, RCX, c as u64);
+                e::vcpu_setgpr(slot, RDX, d as u64);
+                e::vcpu_vmwrite(slot, 0x681e, rip + 2);
+            }
+            31 => {
+                // RDMSR: index=ECX -> EAX:EDX via kernel MSR mechanism.
+                let msr = e::vcpu_getgpr(slot, RCX) as u32;
+                let val = e::msr_read(msr);
+                e::vcpu_setgpr(slot, RAX, val & 0xffff_ffff);
+                e::vcpu_setgpr(slot, RDX, (val >> 32) & 0xffff_ffff);
+                e::vcpu_vmwrite(slot, 0x681e, rip + 2);
+            }
+            32 => {
+                // WRMSR: index=ECX, value=EAX:EDX. EFER must go to VMCS guest EFER
+                // (gates long mode); other MSRs via the kernel MSR writer.
+                let msr = e::vcpu_getgpr(slot, RCX) as u32;
+                let val = (e::vcpu_getgpr(slot, RAX) & 0xffff_ffff)
+                        | ((e::vcpu_getgpr(slot, RDX) & 0xffff_ffff) << 32);
+                if msr == 0xc0000080 {
+                    let cur = e::vcpu_vmread(slot, 0x2806);
+                    let new = (cur & (1 << 10)) | (val & !(1u64 << 10)); // keep LMA
+                    e::vcpu_vmwrite(slot, 0x2806, new);
+                } else {
+                    e::msr_write(msr, val);
+                }
+                e::vcpu_vmwrite(slot, 0x681e, rip + 2);
+            }
+            28 => {
+                // CR access. exit_qual: cr=bits0-3, access=bits4-5, reg=bits8-11.
+                let q = e::vcpu_exitinfo(slot, 0);
+                let cr = q & 0xf;
+                let access = (q >> 4) & 0x3;
+                let reg = (q >> 8) & 0xf;
+                if cr == 4 && access == 0 {
+                    // mov to CR4: apply guest value but keep VMXE (nested KVM requires
+                    // L2 CR4.VMXE always set). Read-shadow stays 0 so every CR4 write
+                    // keeps trapping here.
+                    let val = e::vcpu_getgpr(slot, reg) | (1u64 << 13);
+                    e::vcpu_vmwrite(slot, 0x6804, val);
+                }
+                let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 3 } else { l } };
+                e::vcpu_vmwrite(slot, 0x681e, rip + ilen);
+            }
+            12 => { // HLT
+                e::log(0xDE90u64 | (((n as u64) & 0xffff) << 16));
+                hlt = true;
+                break;
+            }
+            2 => { // triple fault
+                e::log(0xDE91u64 | (((n as u64) & 0xffff) << 16));
+                break;
+            }
+            0 => {
+                // Synchronous exception: log vector+fault rip (diag), then stop.
+                let info = e::vcpu_vmread(slot, 0x4404);
+                let exc_rip = e::vcpu_vmread(slot, 0x681e);
+                e::log(0xDE92u64 | (((info & 0xff) as u64) << 16));
+                e::log(0xDE93u64 | ((exc_rip & 0xffff) << 16));
+                e::log(0xDE94u64 | (((exc_rip >> 16) & 0xffff) << 16));
+                break;
+            }
+            48 => {
+                // EPT violation: the guest touched a GPA our EPT doesn't map. Log the
+                // GPA + faulting GPA-context and stop (with RAM sized to the kernel it
+                // should not happen).
+                let gpa = e::vcpu_vmread(slot, 0x2400);
+                e::log(0xDE95u64 | ((gpa & 0xffff) << 16));
+                e::log(0xDE96u64 | (((gpa >> 16) & 0xffff) << 16));
+                e::log(0xDE97u64 | (((gpa >> 32) & 0xffff) << 16));
+                break;
+            }
+            30 => {
+                // IO instruction: with IO-exiting off this shouldn't appear; if it
+                // does, just advance past it (KVM forwards serial when off).
+                let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 1 } else { l } };
+                e::vcpu_vmwrite(slot, 0x681e, rip + ilen);
+            }
+            _ => { e::log(0xDE98u64 | (((reason & 0xffff) as u64) << 16)); break; }
         }
     }
-    e::log(0xDE90u64 | (((n as u64) & 0xffff) << 16)); // number of exits handled
+    let _ = hlt;
+    e::log(0xDE99u64 | (((n as u64) & 0xffff) << 16)); // exits handled
+    // DIAG: full boot_params fields + cmdline bytes.
+    {
+        let rd32 = |off: usize| -> u32 { unsafe { core::ptr::read_volatile((rgn_va + 0x90000 + off) as *const u32) } };
+        let rd8  = |off: usize| -> u8  { unsafe { core::ptr::read_volatile((rgn_va + 0x90000 + off) as *const u8) } };
+        let rc   = |off: usize| -> u8  { unsafe { core::ptr::read_volatile((rgn_va + off) as *const u8) } };
+        e::log(0xDF10u64 | ((rd32(0x228) & 0xffff) as u64) << 16);         // cmd_line_ptr lo
+        e::log(0xDF11u64 | (((rd32(0x228) >> 16) & 0xffff) as u64) << 16); // cmd_line_ptr hi
+        e::log(0xDF12u64 | ((rd32(0x230) & 0xffff) as u64) << 16);         // kernel_alignment lo
+        e::log(0xDF13u64 | ((rd32(0x260) & 0xffff) as u64) << 16);         // init_size lo
+        e::log(0xDF14u64 | (((rd32(0x260) >> 16) & 0xffff) as u64) << 16); // init_size hi
+        e::log(0xDF15u64 | ((rd8(0x234) as u64) << 16));                   // relocatable
+        // cmdline first 8 bytes at 0x80000
+        let mut w=0u64; for i in 0..8 { w |= (rc(0x80000+i) as u64) << (i*8); }
+        e::log(0xDF16u64 | ((w & 0xffff) << 16));
+        e::log(0xDF17u64 | (((w >> 16) & 0xffff) << 16));
+        e::log(0xDF18u64 | (((w >> 32) & 0xffff) << 16));
+        e::log(0xDF19u64 | (((w >> 48) & 0xffff) << 16));
+    }
     e::exit(0);
 }
