@@ -25,8 +25,8 @@ use wayland::wire::Stream;
 //   FB_SLOT     shared region: scanout framebuffer (READ|WRITE), FB_W*FB_H*4 bytes
 const CLIENT_EP: u64 = 100;
 const FB_SLOT: usize = 1;
-const FB_W: i32 = 64;
-const FB_H: i32 = 64;
+const FB_W: i32 = 32;
+const FB_H: i32 = 32;
 
 // Status tags written to the kernel log so the boot test can assert the pipeline.
 const UP: u64 = 0xA000;
@@ -53,31 +53,49 @@ pub extern "C" fn _start() -> ! {
     };
     let mut sess = Session::new(fb);
 
-    // Receive client request words from the connection endpoint and feed them to
-    // the session one wire message at a time.
+    // Receive client request bytes from the connection endpoint and feed them to
+    // the session one wire message at a time. A single Wayland message may exceed
+    // the IPC word limit (MSG_WORDS=8), and a `sendv` may carry several messages,
+    // so we accumulate bytes across reads and pull whole frames out of the buffer.
     let mut words = [0u64; 8];
+    let mut acc = [0u8; 256];
+    let mut acc_len = 0usize;
     loop {
         let n = e::recvv(CLIENT_EP, &mut words);
         if n == 0 {
             e::exit(0);
         }
-        let mut bytes = [0u8; 64];
-        let mut len = 0usize;
+        // append incoming words' bytes to the accumulator
         for w in &words[..n] {
             for b in w.to_ne_bytes() {
-                if len < bytes.len() { bytes[len] = b; len += 1; }
+                if acc_len < acc.len() { acc[acc_len] = b; acc_len += 1; }
             }
         }
-        let mut s = Stream::new(&bytes[..len]);
-        while let Some(frame) = s.next_frame() {
-            match sess.handle(frame) {
-                Some(OutEvent::Frame { counter, hash }) => {
-                    e::log(COMMITTED | (counter << 16));
-                    e::log(FRAME_HASH | (hash << 16));
+        // pull every complete frame currently buffered
+        loop {
+            let mut s = Stream::new(&acc[..acc_len]);
+            let frame_len = match s.next_frame() {
+                Some(f) => {
+                    let len = f.len();
+                    match sess.handle(f) {
+                        Some(OutEvent::Frame { counter, hash }) => {
+                            e::log(COMMITTED | (counter << 16));
+                            e::log(FRAME_HASH | (hash << 16));
+                        }
+                        Some(OutEvent::ProtocolError) => e::log(ERR),
+                        None => {}
+                    }
+                    len
                 }
-                Some(OutEvent::ProtocolError) => e::log(ERR),
-                None => {}
+                None => break,
+            };
+            // shift consumed bytes down
+            let mut i = frame_len;
+            while i < acc_len {
+                acc[i - frame_len] = acc[i];
+                i += 1;
             }
+            acc_len -= frame_len;
         }
     }
 }
