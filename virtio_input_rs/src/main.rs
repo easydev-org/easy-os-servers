@@ -112,25 +112,67 @@ pub extern "C" fn _start() -> ! {
         e::log(0xC0FF | (4 << 16));
         e::exit(1);
     }
+    let ver = rd(base, 0x004);
+
+    // Modern (v2) register offsets.
+    const R_STATUS_M: usize = 0x070;
+    const R_QDESC_LO: usize = 0x080;
+    const R_QDESC_HI: usize = 0x084;
+    const R_QDRV_LO: usize = 0x090;
+    const R_QDRV_HI: usize = 0x094;
+    const R_QDEV_LO: usize = 0x0a0;
+    const R_QDEV_HI: usize = 0x0a4;
+    const R_QREADY: usize = 0x044;
+
+    // Common init: reset, ACK, DRIVER.
     wr(base, R_STATUS, 0);
     wr(base, R_STATUS, S_ACK);
     wr(base, R_STATUS, S_ACK | S_DRIVER);
-    let _ = rd(base, R_DEVFEA);
-    wr(base, R_DRVFEA, 0);
-    // Feature negotiation handshake (virtio spec): set FEATURES_OK and verify.
-    wr(base, R_STATUS, S_ACK | S_DRIVER | S_FEATURES_OK);
-    wr(base, R_GPSIZE, 4096);
-    wr(base, R_QSEL, 0); // event queue (queue 0 for virtio-input)
-    let qmax = rd(base, R_QNUMMAX);
-    if qmax == 0 {
-        e::log(0xC0FF | (5 << 16));
-        e::exit(1);
+
+    let qnum;
+    if ver >= 2 {
+        // ---- MODERN (v2): 64-bit features, negotiate VERSION_1 (bit 32). ----
+        // Device features: sel 0=low, 1=high.
+        wr(base, 0x014, 0); let _lo = rd(base, R_DEVFEA);
+        wr(base, 0x014, 1); let _hi = rd(base, R_DEVFEA);
+        // Driver features: accept nothing but set VERSION_1 (bit 32 -> high word bit0).
+        wr(base, 0x024, 0); wr(base, R_DRVFEA, 0);
+        wr(base, 0x024, 1); wr(base, R_DRVFEA, 1); // VIRTIO_F_VERSION_1
+        // FEATURES_OK + verify.
+        wr(base, R_STATUS_M, S_ACK | S_DRIVER | S_FEATURES_OK);
+        if rd(base, R_STATUS_M) & S_FEATURES_OK == 0 {
+            e::log(0xC0FF | (6 << 16));
+            e::exit(1);
+        }
+        wr(base, R_QSEL, 0);
+        let qmax = rd(base, R_QNUMMAX);
+        if qmax == 0 { e::log(0xC0FF | (5 << 16)); e::exit(1); }
+        qnum = if qmax < NQ as u32 { qmax as usize } else { NQ };
+        wr(base, R_QNUM, qnum as u32);
+        // Program the three ring physical addresses (desc@0, driver/avail@128,
+        // device/used@2048 within our queue page).
+        let desc_p = qphys;
+        let drv_p = qphys + 128;
+        let dev_p = qphys + 2048;
+        wr(base, R_QDESC_LO, desc_p as u32); wr(base, R_QDESC_HI, (desc_p >> 32) as u32);
+        wr(base, R_QDRV_LO, drv_p as u32);   wr(base, R_QDRV_HI, (drv_p >> 32) as u32);
+        wr(base, R_QDEV_LO, dev_p as u32);   wr(base, R_QDEV_HI, (dev_p >> 32) as u32);
+        wr(base, R_QREADY, 1);
+        wr(base, R_STATUS_M, S_ACK | S_DRIVER | S_FEATURES_OK | S_OK);
+    } else {
+        // ---- LEGACY (v1): QUEUE_PFN. ----
+        let _ = rd(base, R_DEVFEA);
+        wr(base, R_DRVFEA, 0);
+        wr(base, R_GPSIZE, 4096);
+        wr(base, R_QSEL, 0);
+        let qmax = rd(base, R_QNUMMAX);
+        if qmax == 0 { e::log(0xC0FF | (5 << 16)); e::exit(1); }
+        qnum = if qmax < NQ as u32 { qmax as usize } else { NQ };
+        wr(base, R_QNUM, qnum as u32);
+        wr(base, R_QALIGN, 2048);
+        wr(base, R_QPFN, (qphys / 4096) as u32);
+        wr(base, R_STATUS, S_ACK | S_DRIVER | S_OK);
     }
-    let qnum = if qmax < NQ as u32 { qmax as usize } else { NQ };
-    wr(base, R_QNUM, qnum as u32);
-    wr(base, R_QALIGN, 2048);
-    wr(base, R_QPFN, (qphys / 4096) as u32);
-    wr(base, R_STATUS, S_ACK | S_DRIVER | S_FEATURES_OK | S_OK);
 
     // Ring layout inside the queue page: descs (16B*qnum) | avail | used.
     let desc = qva as *mut Desc;
