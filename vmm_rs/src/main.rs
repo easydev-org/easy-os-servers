@@ -483,24 +483,5 @@ pub extern "C" fn _start() -> ! {
         }
     }
     let _ = hlt;
-    e::log(0xDE99u64 | (((n as u64) & 0xffff) << 16)); // exits handled
-    // DIAG: full boot_params fields + cmdline bytes.
-    {
-        let rd32 = |off: usize| -> u32 { unsafe { core::ptr::read_volatile((rgn_va + 0x90000 + off) as *const u32) } };
-        let rd8  = |off: usize| -> u8  { unsafe { core::ptr::read_volatile((rgn_va + 0x90000 + off) as *const u8) } };
-        let rc   = |off: usize| -> u8  { unsafe { core::ptr::read_volatile((rgn_va + off) as *const u8) } };
-        e::log(0xDF10u64 | ((rd32(0x228) & 0xffff) as u64) << 16);         // cmd_line_ptr lo
-        e::log(0xDF11u64 | (((rd32(0x228) >> 16) & 0xffff) as u64) << 16); // cmd_line_ptr hi
-        e::log(0xDF12u64 | ((rd32(0x230) & 0xffff) as u64) << 16);         // kernel_alignment lo
-        e::log(0xDF13u64 | ((rd32(0x260) & 0xffff) as u64) << 16);         // init_size lo
-        e::log(0xDF14u64 | (((rd32(0x260) >> 16) & 0xffff) as u64) << 16); // init_size hi
-        e::log(0xDF15u64 | ((rd8(0x234) as u64) << 16));                   // relocatable
-        // cmdline first 8 bytes at 0x80000
-        let mut w=0u64; for i in 0..8 { w |= (rc(0x80000+i) as u64) << (i*8); }
-        e::log(0xDF16u64 | ((w & 0xffff) << 16));
-        e::log(0xDF17u64 | (((w >> 16) & 0xffff) << 16));
-        e::log(0xDF18u64 | (((w >> 32) & 0xffff) << 16));
-        e::log(0xDF19u64 | (((w >> 48) & 0xffff) << 16));
-    }
     e::exit(0);
 }
