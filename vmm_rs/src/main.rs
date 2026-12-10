@@ -338,7 +338,7 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, 0x6818, 0); // IDTR base
     ok &= e::vcpu_vmwrite(slot, 0x4812, 0xFFFF); // GUEST_IDTR_LIMIT
     // Guest RIP = GPA 0x8000 (identity via guest PT + EPT).
-    ok &= e::vcpu_vmwrite(slot, GUEST_RIP, 0x6000000); // entry: staged bzImage protected-mode code
+    ok &= e::vcpu_vmwrite(slot, GUEST_RIP, 0x100000); // entry: staged bzImage protected-mode code
 
     if !ok {
         e::log(FAIL | (3 << 16));
