@@ -189,6 +189,14 @@ pub extern "C" fn _start() -> ! {
             let pa = (i as u64) * 0x20_0000;
             wr(rgn_va + G_PD + i * 8, pa | P_PRESENT | P_WRITE | P_HUGE);
         }
+        // HIGH-HALF map: kernel link VAs 0xffffffff80000000.. map to phys 0..1GiB so the
+        // kernel's indirect calls to 0xffffffff8... resolve. PML4[511] -> a second PDPT
+        // whose entry [510] points at the SAME G_PD (its PA=i*2MiB matches the high VA's
+        // low 30 bits). Extra tables live at G_PDPT2 (0x5000+0x1000 unused area? use fixed
+        // offsets below the guest page tables are at 0x4000-0x9000; carve new pages).
+        const G_PDPT_HI: usize = 0xA000; // a free page after G_STACK(0x9000)
+        wr(rgn_va + G_PML4 + 511*8, (G_PDPT_HI as u64) | P_PRESENT | P_WRITE);
+        wr(rgn_va + G_PDPT_HI + 510*8, (G_PD as u64) | P_PRESENT | P_WRITE);
         let _ = G_PT;
 
         // --- "Kernel" payload loaded by the VMM at GPA 0x100000 (1 MiB), the place
@@ -502,6 +510,14 @@ pub extern "C" fn _start() -> ! {
                 e::log(0xDEA1u64 | ((pdpte & 0xffff) << 16));
                 e::log(0xDEA2u64 | ((pde & 0xffff) << 16));
                 e::log(0xDEA3u64 | (((pde>>16)&0xffff) << 16));
+                let rsp = e::vcpu_vmread(slot, 0x681c);
+                e::log(0xDEB4u64 | ((rsp & 0xffff) << 16));
+                e::log(0xDEB5u64 | (((rsp>>16)&0xffff) << 16));
+                // instruction bytes at faulting rip (phys = rip - 0xffffffff80000000 if high)
+                let phys = (erip.wrapping_sub(0xffffffff80000000u64)) as usize; // high-half -> phys
+                let mut w=0u32; for b in 0..4 { w |= (unsafe{core::ptr::read_volatile((rgn_va+phys+b) as *const u8)} as u32)<<(b*8); }
+                e::log(0xDEB6u64 | ((w as u64 & 0xffff) << 16));
+                e::log(0xDEB7u64 | (((w as u64>>16)&0xffff) << 16));
                 break;
             }
             48 => {
