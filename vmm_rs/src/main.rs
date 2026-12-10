@@ -31,6 +31,8 @@ use libeasyrt as e;
 
 // VMCS field encodings (Intel SDM).
 const GUEST_ES_SEL: u32 = 0x0800;
+const GUEST_FS_SEL: u32 = 0x0808;
+const GUEST_GS_SEL: u32 = 0x080a;
 const GUEST_CS_SEL: u32 = 0x0802;
 const GUEST_SS_SEL: u32 = 0x0804;
 const GUEST_DS_SEL: u32 = 0x0806;
@@ -194,7 +196,7 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, GUEST_FS_AR, ar_data);
     ok &= e::vcpu_vmwrite(slot, GUEST_GS_AR, ar_data);
     ok &= e::vcpu_vmwrite(slot, GUEST_TR_AR, 0x8B); // present, 32-bit busy TSS (usable)
-    ok &= e::vcpu_vmwrite(slot, 0x4820, 0x0001_0000); // LDTR AR unusable
+    ok &= e::vcpu_vmwrite(slot, 0x4820, 0x0000_0082); // GUEST_LDTR_AR (KVM default present LDT)
     // GUEST_VMCS_LINK_POINTER is a single 64-bit field (0x2800). Write ~0 (=
     // INVALID_GPA, "no linked VMCS"). Do NOT also write 0x2801 (its high 32 bits
     // as a separate field) — that split would leave the pointer as 0x00000000_ffffffff
@@ -204,8 +206,10 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, GUEST_DS_SEL, 0x10);
     ok &= e::vcpu_vmwrite(slot, GUEST_ES_SEL, 0x10);
     ok &= e::vcpu_vmwrite(slot, GUEST_SS_SEL, 0x10);
+    ok &= e::vcpu_vmwrite(slot, GUEST_FS_SEL, 0x10);
+    ok &= e::vcpu_vmwrite(slot, GUEST_GS_SEL, 0x10);
     ok &= e::vcpu_vmwrite(slot, GUEST_TR_SEL, 0x18);
-    ok &= e::vcpu_vmwrite(slot, 0x6814, rgn_pa + 0xA000); // GUEST_TR_BASE (valid TSS in region)
+    ok &= e::vcpu_vmwrite(slot, 0x6814, 0); // GUEST_TR_BASE (KVM uses 0 for the dummy TSS)
     ok &= e::vcpu_vmwrite(slot, GUEST_CS_BASE, 0);
     ok &= e::vcpu_vmwrite(slot, GUEST_DS_BASE, 0);
     // CR0: PE=1, PG=1 (long mode). Apply the SDM fixed bits correctly:
@@ -213,7 +217,10 @@ pub extern "C" fn _start() -> ! {
     // where FIXED0 = bits that must be 1, FIXED1 = bits allowed to be 1 (all others
     // must be 0). NOTE: ANDing with FIXED1 (not "FIXED1 | ~0") is what clears
     // reserved bits that must be 0 — getting this wrong yields invalid guest state.
-    let cr0v = 0x80000001u64; // EXACTLY the harness-validated value (PE|PG)
+    // CR0 = PE(bit0) | NE(bit5) | PG(bit31). NE is REQUIRED by VMX (guest CR0.NE
+    // must be 1) — omitting it is "invalid guest state" -> reason 33. The inner
+    // working KVM reports CR0=0x80000021 (note bit5). 0x21 low bits = PE|NE.
+    let cr0v = 0x8000_0021u64;
     ok &= e::vcpu_vmwrite(slot, GUEST_CR0, cr0v);
     ok &= e::vcpu_vmwrite(slot, CTL_CR0_MASK, 0);
     ok &= e::vcpu_vmwrite(slot, CTL_CR0_SHADOW, 0);
@@ -225,7 +232,10 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, GUEST_CR3, G_PML4 as u64);
     // EFER: LME=1 and LMA=1. With the "IA-32e mode guest" entry control set, the
     // guest-state EFER.LMA must be 1 (SDM 26.3.1.4) — LMA=0 is invalid guest state.
-    ok &= e::vcpu_vmwrite(slot, 0x2806, (1 << 8) | (1 << 10)); // LME | LMA
+    ok &= e::vcpu_vmwrite(slot, 0x2806, (1 << 8) | (1 << 10)); // EFER: LME | LMA
+    // GUEST_IA32_PAT: the architectural default. KVM always sets this; leaving it 0
+    // is an invalid PAT value and can fail VM-entry when PAT is loaded/used.
+    ok &= e::vcpu_vmwrite(slot, 0x2804, 0x0007_0406_0007_0406);
     ok &= e::vcpu_vmwrite(slot, GUEST_RFLAGS, 0x2);
     ok &= e::vcpu_vmwrite(slot, 0x681A, 0x400); // DR7
     ok &= e::vcpu_vmwrite(slot, GUEST_RSP, G_STACK as u64);
