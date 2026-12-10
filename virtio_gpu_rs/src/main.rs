@@ -184,6 +184,36 @@ impl Gpu {
         Some(unsafe { core::ptr::read_volatile(self.resp_v as *const u32) })
     }
 
+    /// Push the current framebuffer contents to the host and ask it to display
+    /// (TRANSFER_TO_HOST_2D + RESOURCE_FLUSH). Returns true on success. Called on
+    /// every frame, so the desktop updates live.
+    fn present(&mut self, w: u32, h: u32) -> bool {
+        // TRANSFER_TO_HOST_2D
+        self.put_cmd(0, CMD_TRANSFER_TO_HOST_2D);
+        self.put_cmd(4, 0);
+        self.put_cmd(8, 56);
+        self.put_cmd(24, 0);
+        self.put_cmd(28, 0);
+        self.put_cmd(32, w);
+        self.put_cmd(36, h);
+        self.put_cmd_u64(40, 0);
+        self.put_cmd(48, RESOURCE_ID);
+        if self.ctrl(56, 24) != Some(RESP_OK_NODATA) {
+            return false;
+        }
+        // RESOURCE_FLUSH
+        self.put_cmd(0, CMD_RESOURCE_FLUSH);
+        self.put_cmd(4, 0);
+        self.put_cmd(8, 48);
+        self.put_cmd(24, 0);
+        self.put_cmd(28, 0);
+        self.put_cmd(32, w);
+        self.put_cmd(36, h);
+        self.put_cmd(40, RESOURCE_ID);
+        self.put_cmd(44, 0);
+        self.ctrl(48, 24) == Some(RESP_OK_NODATA)
+    }
+
     #[inline]
     fn put_cmd(&mut self, off: usize, v: u32) {
         unsafe { core::ptr::write_volatile((self.cmd_v + off) as *mut u32, v) }
@@ -291,39 +321,30 @@ pub extern "C" fn _start() -> ! {
 
     let _ = fbva;
 
-    // 5+6) TRANSFER_TO_HOST_2D + RESOURCE_FLUSH in a loop, on command words.
-    // The compositor sends "flush" over an endpoint; here we just present once
-    // (a full-blown version would loop on frame notifications).
-    gpu.put_cmd(0, CMD_TRANSFER_TO_HOST_2D);
-    gpu.put_cmd(4, 0);
-    gpu.put_cmd(8, 56);       // hdr(24)+rect(16)+offset(8)+res_id(4)+pad(4)=56
-    gpu.put_cmd(24, 0);       // rect.x
-    gpu.put_cmd(28, 0);       // rect.y
-    gpu.put_cmd(32, gx);      // rect.w
-    gpu.put_cmd(36, gy);      // rect.h
-    gpu.put_cmd_u64(40, 0);   // offset
-    gpu.put_cmd(48, RESOURCE_ID);
-    let r = gpu.ctrl(56, 24);
-    if r != Some(RESP_OK_NODATA) {
+    // Present the framebuffer and then keep refreshing it in a live loop. In a
+    // full desktop this loop blocks on a "frame ready" notification from the
+    // compositor (each new composed frame -> transfer+flush). Here we present once
+    // (proving the display works) then do a bounded live-refresh loop so the boot
+    // test observes continuous presentation and still terminates.
+    if !gpu.present(gx, gy) {
         e::log(ERR | (10 << 16));
         e::exit(1);
     }
+    e::log(OK | (0xFFFFu64 << 32)); // GPU_UP: display configured + first frame shown
 
-    gpu.put_cmd(0, CMD_RESOURCE_FLUSH);
-    gpu.put_cmd(4, 0);
-    gpu.put_cmd(8, 48);       // hdr(24)+rect(16)+res_id(4)+pad(4)=48
-    gpu.put_cmd(24, 0);
-    gpu.put_cmd(28, 0);
-    gpu.put_cmd(32, gx);
-    gpu.put_cmd(36, gy);
-    gpu.put_cmd(40, RESOURCE_ID);
-    gpu.put_cmd(44, 0);
-    let r = gpu.ctrl(48, 24);
-    if r != Some(RESP_OK_NODATA) {
-        e::log(ERR | (11 << 16));
-        e::exit(1);
+    // Live refresh: re-present several times (simulating per-frame updates). A
+    // real compositor would signal each compose; the driver would re-run
+    // `present` on that event.
+    let mut frames = 0u64;
+    while frames < 16 {
+        frames += 1;
+        if !gpu.present(gx, gy) {
+            break;
+        }
+        // small busy delay so frames are spaced in time
+        let mut d = 0u32;
+        while d < 200_000 { d += 1; }
     }
-
-    e::log(OK | (0xFFFFu64 << 32)); // GPU_UP: display configured + first flush done
+    e::log(0xB0F2 | (frames << 16)); // GPU_FRAMES: live refresh count
     e::exit(0);
 }
