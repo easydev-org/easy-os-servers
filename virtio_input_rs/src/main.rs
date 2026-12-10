@@ -154,7 +154,6 @@ pub extern "C" fn _start() -> ! {
         avail.add(1).write_volatile(qnum as u16); // avail.idx = qnum
     }
     wr(base, R_QNOTIFY, 0);
-
     e::log(0xC0D0); // SETUP_OK: device configured, event queue posted
 
     // Bind the device IRQ (GSI passed in the config page) to our Notification, then
