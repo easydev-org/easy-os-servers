@@ -22,6 +22,8 @@ use libeasyrt as e;
 const DEV_SLOT: usize = 1;
 const QPAGE_SLOT: usize = 2;
 const EVPAGE_SLOT: usize = 3; // pool of event buffers
+const NOTIF_SLOT: usize = 4;  // Notification to bind the device IRQ to (RECV)
+const CFG_SLOT: usize = 5;    // config page: u64 GSI at offset 0
 
 // virtio-mmio regs (legacy)
 const R_MAGIC: usize = 0x000;
@@ -141,42 +143,48 @@ pub extern "C" fn _start() -> ! {
 
     e::log(0xC0D0); // SETUP_OK: device configured, event queue posted
 
-    // Drain the used ring for events. NOTE: true virtio-input is IRQ-driven (the
-    // device raises an interrupt, an OS binds it to a Notification and the driver
-    // blocks in wait_notify). This platform layer does not yet expose per-slot
-    // virtio-mmio GSIs, so we use a short, bounded poll of the used ring (not a
-    // long busy-spin) and return once an event is seen or the small budget lapses.
-    // Wiring IRQ->Notification here is the remaining step for fully event-driven
-    // input (tracked; the compositor already accepts injected events either way).
+    // Bind the device IRQ (GSI passed in the config page) to our Notification, then
+    // BLOCK until the device raises an interrupt — fully event-driven input, the
+    // way an OS virtio-input driver works (no busy-polling).
+    let mut gsi_valid = false;
+    if let Some(cfg) = e::map_shared(CFG_SLOT) {
+        let gsi = unsafe { core::ptr::read_volatile(cfg as *const u64) } as u8;
+        if gsi != 0xff {
+            gsi_valid = e::irq_bind(NOTIF_SLOT, gsi);
+        }
+    }
+    e::log(if gsi_valid { 0xC0D1 } else { 0xC0D2 }); // IRQ bound / no IRQ
+
+    // Drain loop: wait for an interrupt notification, then read the used ring.
     let used = (qva + 2048) as *mut u16;
     let mut last_used = 0u16;
     let mut got = 0u64;
-    let mut spins: u64 = 0;
-    while spins < 2_000_000 {
-        spins += 1;
-        let u = unsafe { used.add(1).read_volatile() };
-        if u == last_used {
-            continue;
+    let mut waits = 0u32;
+    while waits < 4 {
+        waits += 1;
+        if gsi_valid {
+            // Block until the device raises its interrupt (event-driven). This is
+            // the production path; the boot test injects a key so it returns.
+            let _ = e::wait_notify(NOTIF_SLOT);
+        } else {
+            let mut d = 0u32; while d < 500_000 { d += 1; }
         }
+        let u = unsafe { used.add(1).read_volatile() };
         while last_used != u {
             let slot = (last_used % qnum as u16) as usize;
-            let ring = (qva + 2048 + 4) as *const u32; // used.ring[].id
+            let ring = (qva + 2048 + 4) as *const u32;
             let _id = unsafe { ring.add(2 * slot).read_volatile() };
             let elen = unsafe { ring.add(2 * slot + 1).read_volatile() };
             last_used = last_used.wrapping_add(1);
             if elen as usize >= EVDESC {
-                // decode virtio_input_event { type:u16, code:u16, value:u32 }
                 let p = (evva + slot * EVDESC) as *const u8;
                 let etype = unsafe { u16::from_le_bytes([*p, *p.add(1)]) };
                 let ecode = unsafe { u16::from_le_bytes([*p.add(2), *p.add(3)]) };
-                let eval = unsafe {
-                    u32::from_le_bytes([*p.add(4), *p.add(5), *p.add(6), *p.add(7)])
-                };
+                let eval = unsafe { u32::from_le_bytes([*p.add(4), *p.add(5), *p.add(6), *p.add(7)]) };
                 if etype == EV_KEY || etype == EV_REL || etype == EV_ABS {
                     got += 1;
                     e::log(EVENT | ((etype as u64) << 16) | ((ecode as u64) << 32) | ((eval as u64 & 0xffff) << 48));
                 }
-                // repost the buffer
                 unsafe {
                     avail.add(2 + ((last_used as usize) % qnum)).write_volatile(slot as u16);
                     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
@@ -188,7 +196,7 @@ pub extern "C" fn _start() -> ! {
         let isr = rd(base, R_ISTATUS);
         wr(base, R_IACK, isr);
         if got > 0 {
-            break; // we proved we can read a real device event
+            break;
         }
     }
 
