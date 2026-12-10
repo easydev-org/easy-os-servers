@@ -212,6 +212,17 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, 0x6814, 0); // GUEST_TR_BASE (KVM uses 0 for the dummy TSS)
     ok &= e::vcpu_vmwrite(slot, GUEST_CS_BASE, 0);
     ok &= e::vcpu_vmwrite(slot, GUEST_DS_BASE, 0);
+    // All other segment bases = 0 (VMCS default is 0, but be explicit).
+    ok &= e::vcpu_vmwrite(slot, 0x6806, 0); // ES_BASE
+    ok &= e::vcpu_vmwrite(slot, 0x680a, 0); // SS_BASE
+    ok &= e::vcpu_vmwrite(slot, 0x680e, 0); // FS_BASE
+    ok &= e::vcpu_vmwrite(slot, 0x6810, 0); // GS_BASE
+    // LDTR: unusable, base 0, limit 0xffff (match working-KVM dump).
+    ok &= e::vcpu_vmwrite(slot, 0x6812, 0);            // LDTR_BASE = 0
+    ok &= e::vcpu_vmwrite(slot, 0x480c, 0xFFFF);        // LDTR_LIMIT
+    ok &= e::vcpu_vmwrite(slot, 0x080c, 0);             // LDTR_SEL = 0
+    // GUEST_IA32_DEBUGCTL = 0.
+    ok &= e::vcpu_vmwrite(slot, 0x2802, 0);
     // CR0: PE=1, PG=1 (long mode). Apply the SDM fixed bits correctly:
     //   cr0 = (desired | FIXED0) & FIXED1
     // where FIXED0 = bits that must be 1, FIXED1 = bits allowed to be 1 (all others
