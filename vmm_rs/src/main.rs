@@ -243,7 +243,7 @@ pub extern "C" fn _start() -> ! {
     // Dump computed controls (lower 32 bits each) vs the TRUE_* low/high, to see
     // if any bit is outside the nested-allowed set.
 
-    let do_run = false; // reason 33 real-exit confirmed; VMCS-currentness across cores suspected
+    let do_run = false; // reason 33 = real VM-entry failure (guest state) under this nested KVM; WIP
     if do_run {
         let reason = e::vcpu_run(slot);
         if reason == u64::MAX {
