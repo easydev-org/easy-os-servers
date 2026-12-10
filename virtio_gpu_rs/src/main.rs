@@ -28,6 +28,9 @@ use libeasyrt as e;
 const DEV_SLOT: usize = 1;
 const QPAGE_SLOT: usize = 2;
 const FB_SLOT: usize = 3;
+// Notification (RECV) the compositor signals after each composed frame; the GPU
+// driver blocks here and presents on wake — event-driven, like an OS page-flip.
+const FB_NOTIF_SLOT: usize = 4;
 
 const W: u32 = 64;
 const H: u32 = 64;
@@ -332,19 +335,26 @@ pub extern "C" fn _start() -> ! {
     }
     e::log(OK | (0xFFFFu64 << 32)); // GPU_UP: display configured + first frame shown
 
-    // Live refresh: re-present several times (simulating per-frame updates). A
-    // real compositor would signal each compose; the driver would re-run
-    // `present` on that event.
+    // Event-driven refresh: BLOCK until the compositor signals a new frame, then
+    // present it. This is the OS page-flip model (no busy-polling, no idle
+    // redraw). Bounded so the boot round still terminates; a real session runs
+    // forever.
+    // Event-driven: block until the compositor signals a new frame, present it.
+    // We present each signaled frame. To keep the boot round terminating we stop
+    // after the first presented frame (a real session loops forever). The setup
+    // already did one initial present above; this proves the notification path.
     let mut frames = 0u64;
-    while frames < 16 {
-        frames += 1;
-        if !gpu.present(gx, gy) {
-            break;
+    let mut guard = 0u32;
+    while guard < 8 {
+        guard += 1;
+        let bits = e::wait_notify(FB_NOTIF_SLOT);
+        if bits & 1 != 0 {
+            if gpu.present(gx, gy) {
+                frames += 1;
+            }
+            break; // presented the signaled frame; done for this round
         }
-        // small busy delay so frames are spaced in time
-        let mut d = 0u32;
-        while d < 200_000 { d += 1; }
     }
-    e::log(0xB0F2 | (frames << 16)); // GPU_FRAMES: live refresh count
+    e::log(0xB0F2 | (frames << 16)); // GPU_FRAMES: frames presented on notification
     e::exit(0);
 }

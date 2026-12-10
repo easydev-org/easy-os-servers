@@ -22,6 +22,8 @@ use wayland::transport::{serve_step, ServeStep, Transport};
 //               bytes — the SAME region the virtio-gpu driver scans out.
 const CLIENT_EP: u64 = 100;
 const FB_SLOT: usize = 1;
+// Notification (SEND) to signal the GPU/display driver that a new frame is ready.
+const FB_NOTIF_SLOT: usize = 2;
 const FB_W: i32 = 64;
 const FB_H: i32 = 64;
 
@@ -81,6 +83,8 @@ pub extern "C" fn _start() -> ! {
         OutEvent::Frame { counter, hash } => {
             e::log(COMMITTED | (counter << 16));
             e::log(0xA002 | (hash << 16));
+            // Wake the display driver: a new frame is ready to scan out.
+            e::notify_bits(FB_NOTIF_SLOT, 1);
         }
         OutEvent::ProtocolError => e::log(ERR),
     };

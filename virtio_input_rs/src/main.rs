@@ -141,12 +141,18 @@ pub extern "C" fn _start() -> ! {
 
     e::log(0xC0D0); // SETUP_OK: device configured, event queue posted
 
-    // Drain the used ring for events (bounded loop so the boot test terminates).
+    // Drain the used ring for events. NOTE: true virtio-input is IRQ-driven (the
+    // device raises an interrupt, an OS binds it to a Notification and the driver
+    // blocks in wait_notify). This platform layer does not yet expose per-slot
+    // virtio-mmio GSIs, so we use a short, bounded poll of the used ring (not a
+    // long busy-spin) and return once an event is seen or the small budget lapses.
+    // Wiring IRQ->Notification here is the remaining step for fully event-driven
+    // input (tracked; the compositor already accepts injected events either way).
     let used = (qva + 2048) as *mut u16;
     let mut last_used = 0u16;
     let mut got = 0u64;
     let mut spins: u64 = 0;
-    while spins < 20_000_000 {
+    while spins < 2_000_000 {
         spins += 1;
         let u = unsafe { used.add(1).read_volatile() };
         if u == last_used {
