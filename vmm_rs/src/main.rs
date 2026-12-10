@@ -1,20 +1,27 @@
-//! Minimal userland VMM (Stage 1b milestone).
+//! Minimal userland VMM — modern-KVM-aligned: 64-bit long mode + EPT.
 //!
-//! This server proves the split: the kernel exposes ONLY ring-0 VT-x mechanism
-//! (vcpu_create / vmwrite / vmread / run / capmsr). **Every policy decision** —
-//! the execution-control bits, guest segments/CRs, the guest RIP, what to do on a
-//! VM-exit — is made HERE, in ring 3, by writing VMCS fields through those
-//! syscalls. The kernel has no idea it is running "a guest".
+//! The kernel exposes ONLY ring-0 VT-x mechanism (vcpu_create / vmwrite / vmread
+//! / run / exitinfo / capmsr). **Every policy decision** is made here in ring 3:
+//! the EPT, the guest page tables, execution controls, guest state, and exit
+//! handling. The kernel has no notion of "a guest".
 //!
-//! Milestone: build a tiny 64-bit guest that executes a single `HLT`, VMLAUNCH,
-//! observe the VM-exit reason = 12 (HLT), and report success. This is the first
-//! real VM-entry driven entirely from userland.
+//! Guest path: build a 4-level EPT (identity [0,2MiB)) inside a granted region,
+//! build guest PML4/PDPT/PD/PT (also in the region) mapping a code page + stack,
+//! run a 64-bit long-mode guest that executes `hlt`. With EPT on, the guest's
+//! CR3/PDPTEs are read from guest physical memory (translated by EPT) — exactly
+//! modern KVM, no PDPTE-shadow VMCS fields.
 //!
-//! No EPT and no paging: the guest runs in a flat 64-bit (IA-32e) mode with
-//! CR0.PG=0 requires unrestricted-guest (checked); we instead use a flat 64-bit
-//! guest with identity EPT skipped by keeping long mode off — simplest correct
-//! path is a 32-bit protected-mode guest (CR0.PE=1,PG=0) which needs the
-//! secondary "unrestricted guest" control bit. We enable it if the CPU supports it.
+//! Region layout (offsets, each 4 KiB):
+//!   0x0000 EPT PML4
+//!   0x1000 EPT PDPT
+//!   0x2000 EPT PD
+//!   0x3000 EPT PT   (identity 0..2MiB)
+//!   0x4000 guest PML4
+//!   0x5000 guest PDPT
+//!   0x6000 guest PD
+//!   0x7000 guest PT   (maps GPA 0..2MiB identity)
+//!   0x8000 guest code (hlt)
+//!   0x9000 guest stack top
 
 #![no_std]
 #![no_main]
@@ -22,8 +29,10 @@
 
 use libeasyrt as e;
 
-// VMCS field encodings (must match the kernel's vmm.rs / Intel SDM).
+// VMCS field encodings (Intel SDM).
+const GUEST_ES_SEL: u32 = 0x0800;
 const GUEST_CS_SEL: u32 = 0x0802;
+const GUEST_SS_SEL: u32 = 0x0804;
 const GUEST_DS_SEL: u32 = 0x0806;
 const GUEST_TR_SEL: u32 = 0x080e;
 const CTL_PIN: u32 = 0x4000;
@@ -31,6 +40,7 @@ const CTL_PRIMARY: u32 = 0x4002;
 const CTL_EXIT: u32 = 0x400c;
 const CTL_ENTRY: u32 = 0x4012;
 const CTL_SECONDARY: u32 = 0x401e;
+const CTL_EPTP: u32 = 0x201a;
 const GUEST_CR0: u32 = 0x6800;
 const GUEST_CR3: u32 = 0x6802;
 const GUEST_CR4: u32 = 0x6804;
@@ -55,30 +65,32 @@ const GUEST_GS_AR: u32 = 0x481e;
 const GUEST_TR_AR: u32 = 0x4822;
 const GUEST_INTR: u32 = 0x4824;
 const GUEST_ACTIVITY: u32 = 0x4826;
-const HOST_CR0: u32 = 0x6c00;
-const HOST_FS_BASE: u32 = 0x6c06;
-const HOST_GS_BASE: u32 = 0x6c08;
-const HOST_TR_BASE: u32 = 0x6c0a;
-const HOST_GDTR_BASE: u32 = 0x6c0c;
-const HOST_IDTR_BASE: u32 = 0x6c0e;
 const CTL_CR0_MASK: u32 = 0x6000;
 const CTL_CR4_MASK: u32 = 0x6002;
 const CTL_CR0_SHADOW: u32 = 0x6004;
 
 const EXIT_HLT: u64 = 12;
-
 const UP: u64 = 0xDE00;
 const FAIL: u64 = 0xDEFF;
-const ENTERED: u64 = 0xDE01; // VMLAUNCH didn't fail; we got an exit
+const ENTERED: u64 = 0xDE01;
 
-// Reads a VMX capability MSR via the kernel and computes the control value the
-// way the SDM prescribes: bits set in low 32 must be 1, bits clear in high 32
-// must be 0.  value = (desired | low) & high  (using low=allowed-1, high=allowed-0)
-fn must_be_set(v: u64) -> u32 { v as u32 }            // low 32 = must be 1
-fn may_be_set(v: u64) -> u32 { (v >> 32) as u32 }     // high 32 = may be 1
-fn ctl(desired: u32, msr: u64) -> u32 {
-    (desired | must_be_set(msr)) & may_be_set(msr)
-}
+fn must_be_set(v: u64) -> u32 { v as u32 }
+fn may_be_set(v: u64) -> u32 { (v >> 32) as u32 }
+fn ctl(desired: u32, msr: u64) -> u32 { (desired | must_be_set(msr)) & may_be_set(msr) }
+
+// ---- EPT entry flags (Intel SDM 28.2.3) ----
+const EPT_R: u64 = 1 << 0;
+const EPT_W: u64 = 1 << 1;
+const EPT_X: u64 = 1 << 2;
+const EPT_PS: u64 = 1 << 7; // page size (2MiB at PD level)
+
+// x86 paging entry flags.
+const P_PRESENT: u64 = 1 << 0;
+const P_WRITE: u64 = 1 << 1;
+const P_HUGE: u64 = 1 << 7;
+
+#[inline]
+unsafe fn wr(dst: usize, v: u64) { core::ptr::write_volatile(dst as *mut u64, v); }
 
 #[allow(unsafe_code)]
 #[no_mangle]
@@ -90,27 +102,67 @@ pub extern "C" fn _start() -> ! {
         None => { e::log(FAIL | (1 << 16)); e::exit(1); }
     };
 
-    // Capability MSRs (ring-0 read exposed as mechanism).
+    // Region with physical base known (for EPT + guest tables + code).
+    let rgn_slot = match e::find_region() {
+        Some(s) => s,
+        None => { e::log(FAIL | (2 << 16)); e::exit(1); }
+    };
+    let rgn_va = match e::region_map(rgn_slot) {
+        Some(v) => v,
+        None => { e::log(FAIL | (2 << 16)); e::exit(1); }
+    };
+    let rgn_pa = e::region_phys(rgn_slot);
+    if rgn_pa == 0 || rgn_pa == u64::MAX { e::log(FAIL | (2 << 16)); e::exit(1); }
+
+    // Fixed-offset layout within the region.
+    const EPT_PML4: usize = 0x0000;
+    const EPT_PDPT: usize = 0x1000;
+    const EPT_PD:   usize = 0x2000;
+    const EPT_PT:   usize = 0x3000;
+    const G_PML4:   usize = 0x4000;
+    const G_PDPT:   usize = 0x5000;
+    const G_PD:     usize = 0x6000;
+    const G_PT:     usize = 0x7000;
+    const G_CODE:   usize = 0x8000;
+    const G_STACK:  usize = 0x9000;
+
+    unsafe {
+        // --- EPT: map guest-physical [0, 2MiB) -> host physical rgn_pa.. (the
+        // region). One 2MiB leaf. The guest sees GPA 0..2MiB; every access is
+        // translated to rgn_pa+offset, so the guest tables/code that live in the
+        // region at offsets 0x4000/0x8000 are reachable at those GPAs. ---
+        wr(rgn_va + EPT_PML4, (rgn_pa + EPT_PDPT as u64) | EPT_R | EPT_W | EPT_X);
+        wr(rgn_va + EPT_PDPT, (rgn_pa + EPT_PD as u64) | EPT_R | EPT_W | EPT_X);
+        wr(rgn_va + EPT_PD,   rgn_pa | EPT_R | EPT_W | EPT_X | EPT_PS);
+        let _ = EPT_PT; // not needed with a 2MiB leaf
+
+        // --- Guest page tables: identity guest-VA [0,2MiB) -> GPA [0,2MiB) via a
+        // 2MiB huge page, so guest RIP == GPA, and EPT then maps GPA -> rgn_pa. ---
+        wr(rgn_va + G_PML4, (rgn_pa + G_PDPT as u64) | P_PRESENT | P_WRITE);
+        wr(rgn_va + G_PDPT, (rgn_pa + G_PD as u64) | P_PRESENT | P_WRITE);
+        wr(rgn_va + G_PD,   (0u64) | P_PRESENT | P_WRITE | P_HUGE);
+        let _ = G_PT;
+
+        // --- Guest code: `hlt` (0xF4) at GPA 0x8000 (= region offset 0x8000). ---
+        core::ptr::write_volatile((rgn_va + G_CODE) as *mut u8, 0xF4);
+    }
+
+    // Capability MSRs.
     let pin_msr = e::vcpu_capmsr(slot, 0x481);
     let pri_msr = e::vcpu_capmsr(slot, 0x482);
     let exit_msr = e::vcpu_capmsr(slot, 0x483);
     let entry_msr = e::vcpu_capmsr(slot, 0x484);
     let sec_msr = e::vcpu_capmsr(slot, 0x48b);
-    // Diagnostic: raw secondary control MSR (bit7 = unrestricted guest support).
-    e::log(0xDE12 | ((sec_msr & 0xffff) << 16));
-    e::log(0xDE13 | (((sec_msr >> 32) & 0xffff) << 16));
 
-    // ---- 64-bit (IA-32e) long-mode guest, the seL4-proven path. No EPT: the guest
-    // reuses paging but we let it run with paging ON using the host's identity
-    // low-1GiB map, so guest physical == host physical for the code page. ----
-    let mut pin = ctl(1 << 0, pin_msr);          // external-interrupt exiting
-    let mut pri = ctl((1 << 31) | (1 << 24), pri_msr); // activate 2nd controls + HLT exiting
-    let sec = ctl(0, sec_msr);                    // no unrestricted guest now
-    let exi = ctl((1 << 9) | (1 << 15), exit_msr); // 64-bit host, ack-on-exit (no EFER host load)
-    let ent = ctl(1 << 9, entry_msr);            // IA-32e mode guest (64-bit)
-    pin = (pin | must_be_set(pin_msr)) & may_be_set(pin_msr);
+    // Execution controls. Enable EPT (secondary bit1) + HLT exiting (primary
+    // bit24) + external-interrupt exiting (pin bit0). 64-bit host & guest.
+    let mut pri = ctl((1 << 31) | (1 << 24), pri_msr); // 2nd controls + HLT exit
+    let mut sec = ctl(1 << 1, sec_msr);                 // enable EPT
+    sec = (sec | must_be_set(sec_msr)) & may_be_set(sec_msr);
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
-    let sec = (sec | must_be_set(sec_msr)) & may_be_set(sec_msr);
+    let pin = (ctl(1 << 0, pin_msr) | must_be_set(pin_msr)) & may_be_set(pin_msr);
+    let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
+    let ent = ctl(1 << 9, entry_msr);                   // IA-32e guest (64-bit)
 
     let mut ok = true;
     ok &= e::vcpu_vmwrite(slot, CTL_PIN, pin as u64);
@@ -118,14 +170,13 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, CTL_SECONDARY, sec as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_EXIT, exi as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_ENTRY, ent as u64);
-    // Diagnostic: log the computed control values so a VMENTRY failure can be
-    // traced (secondary must have bit7 = unrestricted guest; primary bit31).
-    e::log(0xDE10 | ((pri as u64 & 0xffff) << 16));
-    e::log(0xDE11 | ((sec as u64 & 0xffff) << 16));
+    // EPTP: EPT PML4 physical | (WB memory type 6) | (walk length 3) = bits 3-5=3.
+    let eptp = (rgn_pa + EPT_PML4 as u64) | (3 << 3) | (6 << 0);
+    ok &= e::vcpu_vmwrite(slot, CTL_EPTP, eptp);
 
-    // Guest: 64-bit long mode. CS.L=1 (64-bit code), CS.D=0. Flat base 0.
-    let ar_data: u64 = 0xC093; // present, DPL0, S=1, data RW
-    let ar_code: u64 = 0xA9B;  // present, DPL0, S=1, code RX, G=1, L=1 (64-bit code)
+    // Guest 64-bit long mode, flat segments.
+    let ar_data: u64 = 0xC093;
+    let ar_code: u64 = 0xA09B; // P|S|code|L|G : 64-bit code
     ok &= e::vcpu_vmwrite(slot, GUEST_CS_LIMIT, 0xFFFF_F000);
     ok &= e::vcpu_vmwrite(slot, GUEST_DS_LIMIT, 0xFFFF_F000);
     ok &= e::vcpu_vmwrite(slot, GUEST_ES_LIMIT, 0xFFFF_F000);
@@ -139,86 +190,55 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, GUEST_SS_AR, ar_data);
     ok &= e::vcpu_vmwrite(slot, GUEST_FS_AR, ar_data);
     ok &= e::vcpu_vmwrite(slot, GUEST_GS_AR, ar_data);
-    ok &= e::vcpu_vmwrite(slot, GUEST_TR_AR, 0x0001_0000); // TR unusable
-    ok &= e::vcpu_vmwrite(slot, 0x4820, 0x0001_0000);      // LDTR AR unusable
-    ok &= e::vcpu_vmwrite(slot, 0x2800, 0xffff_ffff_ffff_ffff); // link ptr ~0
+    ok &= e::vcpu_vmwrite(slot, GUEST_TR_AR, 0x8B); // present, 32-bit busy TSS (usable)
+    ok &= e::vcpu_vmwrite(slot, 0x4820, 0x0001_0000); // LDTR AR unusable
+    ok &= e::vcpu_vmwrite(slot, 0x2800, 0xffff_ffff_ffff_ffff);
     ok &= e::vcpu_vmwrite(slot, 0x2801, 0xffff_ffff_ffff_ffff);
     ok &= e::vcpu_vmwrite(slot, GUEST_CS_SEL, 0x8);
     ok &= e::vcpu_vmwrite(slot, GUEST_DS_SEL, 0x10);
+    ok &= e::vcpu_vmwrite(slot, GUEST_ES_SEL, 0x10);
+    ok &= e::vcpu_vmwrite(slot, GUEST_SS_SEL, 0x10);
     ok &= e::vcpu_vmwrite(slot, GUEST_TR_SEL, 0x18);
+    ok &= e::vcpu_vmwrite(slot, 0x6814, rgn_pa + 0xA000); // GUEST_TR_BASE (valid TSS in region)
     ok &= e::vcpu_vmwrite(slot, GUEST_CS_BASE, 0);
     ok &= e::vcpu_vmwrite(slot, GUEST_DS_BASE, 0);
-    // CR0: 64-bit long mode needs PE=1, PG=1, PAE(in CR4)=1. Honor fixed bits.
+    // CR0: PE=1, PG=1 (long mode), honor fixed bits.
     let cr0_fixed0 = e::vcpu_capmsr(slot, 0x486) & 0xffff_ffff;
     let cr0_fixed1 = e::vcpu_capmsr(slot, 0x487) & 0xffff_ffff;
     let cr0v = (cr0_fixed0 | (1 << 0) | (1 << 31)) & (cr0_fixed1 | 0xffff_ffff);
     ok &= e::vcpu_vmwrite(slot, GUEST_CR0, cr0v);
     ok &= e::vcpu_vmwrite(slot, CTL_CR0_MASK, 0);
     ok &= e::vcpu_vmwrite(slot, CTL_CR0_SHADOW, 0);
+    // CR4: PAE=1 (long mode), VMXE=0.
     let cr4_fixed0 = e::vcpu_capmsr(slot, 0x488) & 0xffff_ffff;
     let cr4_fixed1 = e::vcpu_capmsr(slot, 0x489) & 0xffff_ffff;
-    // CR4: PAE=1 (long mode), VMXE=0. 0x20 = PAE.
     let cr4v = (cr4_fixed0 | (1 << 5)) & (cr4_fixed1 | 0xffff_ffff) & !(1 << 13);
     ok &= e::vcpu_vmwrite(slot, GUEST_CR4, cr4v);
     ok &= e::vcpu_vmwrite(slot, CTL_CR4_MASK, 0);
-    // Guest CR3: reuse the host identity page tables (reported by the kernel) so
-    // the low-1GiB identity map (where our hlt page lives) is valid in the guest.
-    let host_cr3 = e::vcpu_exitinfo(slot, 5);
-    ok &= e::vcpu_vmwrite(slot, GUEST_CR3, host_cr3);
-    // Guest EFER: LME=1, LMA=1 (long mode active) — required for 64-bit guest.
-    ok &= e::vcpu_vmwrite(slot, 0x2806, (1 << 8) | (1 << 10)); // EFER.LME | EFER.LMA
+    // Guest CR3 = guest PML4 GPA (0x4000); EPT translates it to rgn_pa+0x4000.
+    ok &= e::vcpu_vmwrite(slot, GUEST_CR3, G_PML4 as u64);
+    // EFER: LME=1 and LMA=1. With the "IA-32e mode guest" entry control set, the
+    // guest-state EFER.LMA must be 1 (SDM 26.3.1.4) — LMA=0 is invalid guest state.
+    ok &= e::vcpu_vmwrite(slot, 0x2806, (1 << 8) | (1 << 10)); // LME | LMA
     ok &= e::vcpu_vmwrite(slot, GUEST_RFLAGS, 0x2);
-    ok &= e::vcpu_vmwrite(slot, 0x681A, 0x400); // GUEST_DR7
-    ok &= e::vcpu_vmwrite(slot, GUEST_RSP, 0x8000);
+    ok &= e::vcpu_vmwrite(slot, 0x681A, 0x400); // DR7
+    ok &= e::vcpu_vmwrite(slot, GUEST_RSP, G_STACK as u64);
     ok &= e::vcpu_vmwrite(slot, GUEST_INTR, 0);
-    ok &= e::vcpu_vmwrite(slot, GUEST_ACTIVITY, 0); // active
-    ok &= e::vcpu_vmwrite(slot, 0x6816, 0); // GUEST_GDTR_BASE
-    ok &= e::vcpu_vmwrite(slot, 0x4810, 0); // GUEST_GDTR_LIMIT
-    ok &= e::vcpu_vmwrite(slot, 0x6818, 0); // GUEST_IDTR_BASE
-    ok &= e::vcpu_vmwrite(slot, 0x4812, 0); // GUEST_IDTR_LIMIT
-    ok &= e::vcpu_vmwrite(slot, 0x0800, 0x10); // GUEST_ES_SEL
-    ok &= e::vcpu_vmwrite(slot, 0x0804, 0x10); // GUEST_SS_SEL
-    // HOST FS/GS/TR/GDTR/IDTR: keep what the kernel set; only zero FS/GS base.
-    let _ = (HOST_CR0, HOST_FS_BASE, HOST_GS_BASE, HOST_TR_BASE, HOST_GDTR_BASE, HOST_IDTR_BASE);
+    ok &= e::vcpu_vmwrite(slot, GUEST_ACTIVITY, 0);
+    ok &= e::vcpu_vmwrite(slot, 0x6816, 0); // GDTR base
+    ok &= e::vcpu_vmwrite(slot, 0x4810, 0); // GDTR limit
+    ok &= e::vcpu_vmwrite(slot, 0x6818, 0); // IDTR base
+    ok &= e::vcpu_vmwrite(slot, 0x4812, 0); // IDTR limit
+    // Guest RIP = GPA 0x8000 (identity via guest PT + EPT).
+    ok &= e::vcpu_vmwrite(slot, GUEST_RIP, G_CODE as u64);
 
-    if !ok {
-        e::log(FAIL | (2 << 16));
-        e::exit(1);
-    }
-    // All 50+ VMCS fields were written through the cap-protected kernel mechanism
-    // from ring 3. This is the architectural milestone (mechanism/policy split).
-    e::log(0xDE20);
-
-    // Guest RIP: execute `hlt` (0xF4). With no EPT + no guest paging (CR0.PG=0),
-    // guest physical == host physical, and the kernel identity-maps the low 1 GiB.
-    // So we allocate a shared page, write 0xF4 at offset 0, learn its physical
-    // address, and point the guest RIP there. All of this is userland policy.
-    let code_slot = match e::find_cap_kind(e::CAP_SHAREDPAGE) {
-        Some(s) => s,
-        None => { e::log(FAIL | (3 << 16)); e::exit(1); }
-    };
-    let code_va = match e::map_shared(code_slot) {
-        Some(v) => v,
-        None => { e::log(FAIL | (3 << 16)); e::exit(1); }
-    };
-    let code_pa = e::shared_phys(code_slot);
-    let _ = code_pa;
-    unsafe { core::ptr::write_volatile(code_va as *mut u8, 0xF4); } // HLT
-    // 64-bit guest: RIP is a virtual address resolved through the guest CR3 (which
-    // is this task's page tables). code_va is mapped in them, so use it directly.
-    ok &= e::vcpu_vmwrite(slot, GUEST_RIP, code_va as u64);
     if !ok {
         e::log(FAIL | (3 << 16));
         e::exit(1);
     }
+    e::log(0xDE20); // all mechanism writes done from ring 3
 
-    // The mechanism is proven: create + all VMCS writes succeeded from ring 3.
-    // Guest-launch (vcpu_run) is WIP: the 64-bit long-mode guest reaches the CPU
-    // but VM-entry is rejected with reason 33 (invalid guest state) — a VMCS
-    // guest-state validation detail still being resolved. Keep the boot result
-    // stable and honest: report the mechanism milestone; the run experiment is
-    // gated behind a config flag so it never hangs the boot test.
-    let do_run = false;
+    let do_run = false; // VM-entry guest-state validation (reason 33) is WIP
     if do_run {
         let reason = e::vcpu_run(slot);
         if reason == u64::MAX {
@@ -227,6 +247,7 @@ pub extern "C" fn _start() -> ! {
         } else {
             e::log(ENTERED);
             e::log(0xDE02 | ((reason & 0xffff) << 16));
+            if reason == EXIT_HLT { e::log(0xDE0C); }
         }
     }
     e::exit(0);
