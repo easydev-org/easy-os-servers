@@ -114,7 +114,7 @@ impl Gpu {
         if rd(base, R_DEVICE_ID) != 16 {
             return None;
         }
-        // Version-aware init: modern v2 (separate ring addresses) or legacy v1.
+        // MODERN v2 ONLY (requires qemu -global virtio-mmio.force-legacy=false).
         const S_FEATURES_OK: u32 = 8;
         const R_QDESC_LO: usize = 0x080; const R_QDESC_HI: usize = 0x084;
         const R_QDRV_LO: usize = 0x090;  const R_QDRV_HI: usize = 0x094;
@@ -122,41 +122,29 @@ impl Gpu {
         const R_QREADY: usize = 0x044;
         const R_FEATSEL_DEV: usize = 0x014; const R_FEATSEL_DRV: usize = 0x024;
         let ver = rd(base, R_VERSION);
+        if ver < 2 {
+            return None; // legacy not supported
+        }
         wr(base, R_STATUS, 0);
         wr(base, R_STATUS, S_ACK);
         wr(base, R_STATUS, S_ACK | S_DRIVER);
-        let qnum;
-        if ver >= 2 {
-            wr(base, R_FEATSEL_DEV, 0); let _ = rd(base, R_DEVFEA);
-            wr(base, R_FEATSEL_DEV, 1); let _ = rd(base, R_DEVFEA);
-            wr(base, R_FEATSEL_DRV, 0); wr(base, R_DRVFEA, 0);
-            wr(base, R_FEATSEL_DRV, 1); wr(base, R_DRVFEA, 1); // VIRTIO_F_VERSION_1
-            wr(base, R_STATUS, S_ACK | S_DRIVER | S_FEATURES_OK);
-            if rd(base, R_STATUS) & S_FEATURES_OK == 0 { return None; }
-            wr(base, R_QSEL, 0); // control queue
-            let qmax = rd(base, R_QNUMMAX);
-            if qmax == 0 { return None; }
-            qnum = if qmax < 8 { qmax as u16 } else { 8 };
-            wr(base, R_QNUM, qnum as u32);
-            let dp = qphys; let ap = qphys + 128; let up = qphys + 2048;
-            wr(base, R_QDESC_LO, dp as u32); wr(base, R_QDESC_HI, (dp>>32) as u32);
-            wr(base, R_QDRV_LO, ap as u32);  wr(base, R_QDRV_HI, (ap>>32) as u32);
-            wr(base, R_QDEV_LO, up as u32);  wr(base, R_QDEV_HI, (up>>32) as u32);
-            wr(base, R_QREADY, 1);
-            wr(base, R_STATUS, S_ACK | S_DRIVER | S_FEATURES_OK | S_OK);
-        } else {
-            let _ = rd(base, R_DEVFEA);
-            wr(base, R_DRVFEA, 0);
-            wr(base, R_GPSIZE, 4096);
-            wr(base, R_QSEL, 0);
-            let qmax = rd(base, R_QNUMMAX);
-            if qmax == 0 { return None; }
-            qnum = if qmax < 8 { qmax as u16 } else { 8 };
-            wr(base, R_QNUM, qnum as u32);
-            wr(base, R_QALIGN, 2048);
-            wr(base, R_QPFN, (qphys / 4096) as u32);
-            wr(base, R_STATUS, S_ACK | S_DRIVER | S_OK);
-        }
+        wr(base, R_FEATSEL_DEV, 0); let _ = rd(base, R_DEVFEA);
+        wr(base, R_FEATSEL_DEV, 1); let _ = rd(base, R_DEVFEA);
+        wr(base, R_FEATSEL_DRV, 0); wr(base, R_DRVFEA, 0);
+        wr(base, R_FEATSEL_DRV, 1); wr(base, R_DRVFEA, 1); // VIRTIO_F_VERSION_1
+        wr(base, R_STATUS, S_ACK | S_DRIVER | S_FEATURES_OK);
+        if rd(base, R_STATUS) & S_FEATURES_OK == 0 { return None; }
+        wr(base, R_QSEL, 0); // control queue
+        let qmax = rd(base, R_QNUMMAX);
+        if qmax == 0 { return None; }
+        let qnum = if qmax < 8 { qmax as u16 } else { 8 };
+        wr(base, R_QNUM, qnum as u32);
+        let dp = qphys; let ap = qphys + 128; let up = qphys + 2048;
+        wr(base, R_QDESC_LO, dp as u32); wr(base, R_QDESC_HI, (dp>>32) as u32);
+        wr(base, R_QDRV_LO, ap as u32);  wr(base, R_QDRV_HI, (ap>>32) as u32);
+        wr(base, R_QDEV_LO, up as u32);  wr(base, R_QDEV_HI, (up>>32) as u32);
+        wr(base, R_QREADY, 1);
+        wr(base, R_STATUS, S_ACK | S_DRIVER | S_FEATURES_OK | S_OK);
 
         Some(Gpu {
             base,
