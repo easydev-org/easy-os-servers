@@ -156,11 +156,15 @@ pub extern "C" fn _start() -> ! {
         wr(rgn_va + G_PD,   (0u64) | P_PRESENT | P_WRITE | P_HUGE);
         let _ = G_PT;
 
-        // --- Guest code at GPA 0x8000: three CPUID (0F A2) instructions then HLT.
-        // CPUID always VM-exits (reason 10) regardless of control bits; HLT-exiting
-        // is not exposed under nested KVM. The VMM handles each CPUID exit by
-        // advancing GUEST_RIP by 2 and VMRESUME-ing — a real exit-dispatch loop. ---
-        let code = [0x0F, 0xA2, 0x0F, 0xA2, 0x0F, 0xA2, 0xF4]; // 3x CPUID then HLT (HLT not reached)
+        // --- Guest code at GPA 0x8000: a real computation that writes a result to
+        // guest memory, then CPUID to exit. `mov dword [0x9000], 0x2a` stores 42 at
+        // GPA 0x9000; with EPT that lands at region offset 0x9000, so the VMM can
+        // read it back and verify the guest actually computed/wrote a value. ---
+        let code = [
+            0xC7, 0x04, 0x25, 0x00, 0x90, 0x00, 0x00, 0x2A, 0x00, 0x00, 0x00, // mov dword [0x9000], 42
+            0x0F, 0xA2,                                                     // cpuid (exit)
+            0xF4,                                                           // hlt
+        ];
         for (i, b) in code.iter().enumerate() {
             core::ptr::write_volatile((rgn_va + G_CODE + i) as *mut u8, *b);
         }
@@ -297,7 +301,7 @@ pub extern "C" fn _start() -> ! {
     let do_run = true;
     if do_run {
         let mut cpuid = 0u32;
-        for _ in 0..8 {
+        for _ in 0..4 {
             let reason = e::vcpu_run(slot);
             if reason == u64::MAX {
                 let err = e::vcpu_exitinfo(slot, 0) & 0xffff;
@@ -305,11 +309,12 @@ pub extern "C" fn _start() -> ! {
                 break;
             }
             e::log(0xDE02 | ((reason & 0xffff) << 16));
-            if reason == 10 { // CPUID: advance RIP by 2 and VMRESUME
+            if reason == 10 { // CPUID: guest ran the store then cpuid; check mem
                 cpuid += 1;
-                if cpuid >= 3 { break; } // handled all 3 CPUIDs; don't resume into HLT
-                let rip = e::vcpu_vmread(slot, 0x681e);
-                e::vcpu_vmwrite(slot, 0x681e, rip + 2);
+                // Read what the guest wrote at GPA 0x9000 (region offset 0x9000).
+                let val = unsafe { core::ptr::read_volatile((rgn_va + 0x9000) as *const u32) };
+                e::log(0xDE0C | ((val as u64 & 0xffff) << 16)); // report guest's value
+                break; // one CPUID exit is enough; don't resume into HLT
             } else {
                 break;
             }
