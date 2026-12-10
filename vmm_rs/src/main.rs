@@ -129,19 +129,27 @@ pub extern "C" fn _start() -> ! {
     const G_STACK:  usize = 0x9000;
 
     unsafe {
-        // --- EPT: map guest-physical [0, region_size) -> host physical rgn_pa..
-        // using 4 KiB pages (EPT 2MiB/1GiB leaf pages require the target to be
-        // aligned to the page size; rgn_pa is only 4K-aligned, so a 2MiB leaf is
-        // INVALID and causes an EPT violation on first access). 4-level walk:
-        // PML4->PDPT->PD->PT, each PT entry maps one 4K page GPA->HPA. ---
-        const REGION_PAGES: usize = 1024; // 4 MiB region (holds a payload at 1 MiB)
+        // --- EPT: map guest-physical [0, 16 MiB) -> host physical rgn_pa.. using
+        // 4 KiB pages. rgn_pa is only 4K-aligned (a 2MiB leaf would require 2MiB
+        // alignment -> invalid), so use 4K leaves. One PT covers 2 MiB (512*4K),
+        // so the PD needs 8 entries -> 8 PTs to span 16 MiB. PTs are 8 consecutive
+        // pages at EPT_PT.. (the guest is 32-bit PG=0 here, so guest page tables
+        // aren't used and this region space is free). ---
+        const REGION_PAGES: usize = 4096; // 16 MiB
         wr(rgn_va + EPT_PML4, (rgn_pa + EPT_PDPT as u64) | EPT_R | EPT_W | EPT_X);
         wr(rgn_va + EPT_PDPT, (rgn_pa + EPT_PD as u64) | EPT_R | EPT_W | EPT_X);
-        wr(rgn_va + EPT_PD,   (rgn_pa + EPT_PT as u64) | EPT_R | EPT_W | EPT_X); // -> PT
+        let pt_base_off = EPT_PT; // 0x3000
+        for pdi in 0..8usize {
+            let pt_off = pt_base_off + pdi * 0x1000;
+            wr(rgn_va + EPT_PD + pdi * 8, (rgn_pa + pt_off as u64) | EPT_R | EPT_W | EPT_X);
+        }
         for i in 0..REGION_PAGES {
             let gpa = (i * 0x1000) as u64;
             let hpa = rgn_pa + gpa;
-            wr(rgn_va + EPT_PT + i * 8, hpa | EPT_R | EPT_W | EPT_X);
+            let pdi = i / 512;
+            let pti = i % 512;
+            let pt_off = pt_base_off + pdi * 0x1000;
+            wr(rgn_va + pt_off + pti * 8, hpa | EPT_R | EPT_W | EPT_X);
         }
         // Guest page tables live in the same region and are addressed by GPA =
         // region offset (they are within [0, 256KiB), covered by the EPT above).
@@ -163,18 +171,7 @@ pub extern "C" fn _start() -> ! {
         // Demonstrates the guest establishing its own runtime environment and using
         // function calls — the shape a real kernel entry uses. ---
         const KERNEL_ENTRY: u32 = 0x100000;
-        let code = [
-            0x48, 0xC7, 0xC4, 0x00, 0x00, 0x20, 0x00, // mov rsp, 0x200000 (own stack)
-            0xE8, 0x0A, 0x00, 0x00, 0x00,             // call compute
-            0x89, 0x04, 0x25, 0x00, 0x90, 0x00, 0x00, // mov [0x9000], eax
-            0x0F, 0xA2, 0xF4,                         // cpuid ; hlt
-            0x31, 0xC0,                               // compute: xor eax,eax
-            0xB9, 0x64, 0x00, 0x00, 0x00,             // mov ecx,100
-            0x01, 0xC8,                               // L: add eax,ecx
-            0xFF, 0xC9,                               // dec ecx
-            0x75, 0xFA,                               // jnz L
-            0xC3,                                     // ret
-        ];
+        let code = [0xC7,0x05,0x00,0x00,0xF0,0x00,0xEF,0xBE,0xAD,0xDE,0x66,0xBA,0xF8,0x03,0xB0,0x48,0xEE,0xB0,0x0A,0xEE,0xF4];
         for (i, b) in code.iter().enumerate() {
             core::ptr::write_volatile((rgn_va + KERNEL_ENTRY as usize + i) as *mut u8, *b);
         }
@@ -198,13 +195,13 @@ pub extern "C" fn _start() -> ! {
 
     // Execution controls WITHOUT EPT (nested KVM shadow-pages). HLT exiting +
     // ext-int exiting, 64-bit host & guest.
-    let mut pri = ctl((1 << 31) | (1 << 24), pri_msr); // 2nd controls + HLT exit
-    let sec = ctl(1 << 1, sec_msr);                     // enable EPT
+    let mut pri = ctl((1 << 31) | (1 << 7), pri_msr); // 2nd controls + HLT exit
+    let sec = ctl((1 << 1) | (1 << 7), sec_msr);        // enable EPT + unrestricted guest (32-bit prot, PG=0)
     let sec = (sec | must_be_set(sec_msr)) & may_be_set(sec_msr);
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
     let pin = (ctl(1 << 0, pin_msr) | must_be_set(pin_msr)) & may_be_set(pin_msr);
     let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
-    let ent = ctl((1 << 9) | (1 << 15), entry_msr);   // IA-32e guest + LOAD_IA32_EFER
+    let ent = ctl(0, entry_msr);                        // 32-bit guest (no IA-32e)
 
     let mut ok = true;
     ok &= e::vcpu_vmwrite(slot, CTL_PIN, pin as u64);
@@ -218,7 +215,7 @@ pub extern "C" fn _start() -> ! {
 
     // Guest 64-bit long mode, flat segments.
     let ar_data: u64 = 0xC093;
-    let ar_code: u64 = 0xA09B; // P|S|code|L|G : 64-bit code
+    let ar_code: u64 = 0xC09B; // P|S|code|D|G : 32-bit code
     ok &= e::vcpu_vmwrite(slot, GUEST_CS_LIMIT, 0xFFFF_FFFF);
     ok &= e::vcpu_vmwrite(slot, GUEST_DS_LIMIT, 0xFFFF_FFFF);
     ok &= e::vcpu_vmwrite(slot, GUEST_ES_LIMIT, 0xFFFF_FFFF);
@@ -275,7 +272,7 @@ pub extern "C" fn _start() -> ! {
     // CR0 = PE(bit0) | NE(bit5) | PG(bit31). NE is REQUIRED by VMX (guest CR0.NE
     // must be 1) — omitting it is "invalid guest state" -> reason 33. The inner
     // working KVM reports CR0=0x80000021 (note bit5). 0x21 low bits = PE|NE.
-    let cr0v = 0x8000_0021u64;
+    let cr0v = 0x0000_0021u64; // PE|NE, PG=0 (32-bit protected, unrestricted guest)
     ok &= e::vcpu_vmwrite(slot, GUEST_CR0, cr0v);
     ok &= e::vcpu_vmwrite(slot, CTL_CR0_MASK, 0);
     ok &= e::vcpu_vmwrite(slot, CTL_CR0_SHADOW, 0);
@@ -283,14 +280,14 @@ pub extern "C" fn _start() -> ! {
     // itself in VMX operation, and nested_guest_cr4_valid requires
     // VMXON_CR4_ALWAYSON = X86_CR4_VMXE (bit13) to be SET. Omitting VMXE is exactly
     // what caused reason 33 (kvm_nested_vmenter_failed: !nested_guest_cr4_valid).
-    let cr4v = (1u64 << 5) | (1u64 << 13); // PAE | VMXE = 0x2020
+    let cr4v = 1u64 << 13; // VMXE only (no paging in 32-bit prot)
     ok &= e::vcpu_vmwrite(slot, GUEST_CR4, cr4v);
     ok &= e::vcpu_vmwrite(slot, CTL_CR4_MASK, 0);
     // Guest CR3 = guest PML4 GPA (0x4000); EPT translates it to rgn_pa+0x4000.
     ok &= e::vcpu_vmwrite(slot, GUEST_CR3, G_PML4 as u64); // guest PML4 GPA (EPT translates)
     // EFER: LME=1 and LMA=1. With the "IA-32e mode guest" entry control set, the
     // guest-state EFER.LMA must be 1 (SDM 26.3.1.4) — LMA=0 is invalid guest state.
-    ok &= e::vcpu_vmwrite(slot, 0x2806, (1 << 8) | (1 << 10)); // EFER: LME | LMA
+    ok &= e::vcpu_vmwrite(slot, 0x2806, 0); // EFER: 0 (not long mode)
     // GUEST_IA32_PAT: the architectural default. KVM always sets this; leaving it 0
     // is an invalid PAT value and can fail VM-entry when PAT is loaded/used.
     ok &= e::vcpu_vmwrite(slot, 0x2804, 0x0007_0406_0007_0406);
@@ -316,27 +313,14 @@ pub extern "C" fn _start() -> ! {
 
     let do_run = true;
     if do_run {
-        let mut cpuid = 0u32;
         for _ in 0..4 {
             let reason = e::vcpu_run(slot);
-            if reason == u64::MAX {
-                let err = e::vcpu_exitinfo(slot, 0) & 0xffff;
-                e::log(0xDEFF | (err << 16));
-                break;
-            }
-            e::log(0xDE02 | ((reason & 0xffff) << 16));
-            if reason == 10 { // CPUID: guest ran the store then cpuid; check mem
-                cpuid += 1;
-                // Read what the guest wrote at GPA 0x9000 (region offset 0x9000).
-                let val = unsafe { core::ptr::read_volatile((rgn_va + 0x9000) as *const u32) };
-                e::log(0xDE0C | ((val as u64 & 0xffff) << 16)); // report guest's value
-                break; // one CPUID exit is enough; don't resume into HLT
-            } else {
-                break;
-            }
+            if reason == u64::MAX || reason == 12 { break; }
         }
+        let v = unsafe { core::ptr::read_volatile((rgn_va + 0xF00000) as *const u32) };
+        e::log(0xDE80 | ((v as u64 & 0xffff) << 16));
+        e::log(0xDE81 | (((v as u64 >> 16) & 0xffff) << 16));
         e::log(ENTERED);
-        e::log(0xDE0B | ((cpuid as u64 & 0xffff) << 16));
     }
     e::exit(0);
 }
