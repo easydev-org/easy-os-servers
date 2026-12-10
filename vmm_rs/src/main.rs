@@ -195,8 +195,11 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, GUEST_GS_AR, ar_data);
     ok &= e::vcpu_vmwrite(slot, GUEST_TR_AR, 0x8B); // present, 32-bit busy TSS (usable)
     ok &= e::vcpu_vmwrite(slot, 0x4820, 0x0001_0000); // LDTR AR unusable
+    // GUEST_VMCS_LINK_POINTER is a single 64-bit field (0x2800). Write ~0 (=
+    // INVALID_GPA, "no linked VMCS"). Do NOT also write 0x2801 (its high 32 bits
+    // as a separate field) — that split would leave the pointer as 0x00000000_ffffffff
+    // instead of ~0, which KVM rejects as an invalid link pointer -> reason 33.
     ok &= e::vcpu_vmwrite(slot, 0x2800, 0xffff_ffff_ffff_ffff);
-    ok &= e::vcpu_vmwrite(slot, 0x2801, 0xffff_ffff_ffff_ffff);
     ok &= e::vcpu_vmwrite(slot, GUEST_CS_SEL, 0x8);
     ok &= e::vcpu_vmwrite(slot, GUEST_DS_SEL, 0x10);
     ok &= e::vcpu_vmwrite(slot, GUEST_ES_SEL, 0x10);
@@ -243,7 +246,7 @@ pub extern "C" fn _start() -> ! {
     // Dump computed controls (lower 32 bits each) vs the TRUE_* low/high, to see
     // if any bit is outside the nested-allowed set.
 
-    let do_run = false; // reason 33 = real VM-entry failure (guest state) under this nested KVM; WIP
+    let do_run = false;
     if do_run {
         let reason = e::vcpu_run(slot);
         if reason == u64::MAX {
