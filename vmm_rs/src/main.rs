@@ -129,24 +129,41 @@ pub extern "C" fn _start() -> ! {
     const G_STACK:  usize = 0x9000;
 
     unsafe {
-        // --- EPT: map guest-physical [0, 2MiB) -> host physical rgn_pa.. (the
-        // region). One 2MiB leaf. The guest sees GPA 0..2MiB; every access is
-        // translated to rgn_pa+offset, so the guest tables/code that live in the
-        // region at offsets 0x4000/0x8000 are reachable at those GPAs. ---
+        // --- EPT: map guest-physical [0, region_size) -> host physical rgn_pa..
+        // using 4 KiB pages (EPT 2MiB/1GiB leaf pages require the target to be
+        // aligned to the page size; rgn_pa is only 4K-aligned, so a 2MiB leaf is
+        // INVALID and causes an EPT violation on first access). 4-level walk:
+        // PML4->PDPT->PD->PT, each PT entry maps one 4K page GPA->HPA. ---
+        const REGION_PAGES: usize = 64; // 256 KiB region
         wr(rgn_va + EPT_PML4, (rgn_pa + EPT_PDPT as u64) | EPT_R | EPT_W | EPT_X);
         wr(rgn_va + EPT_PDPT, (rgn_pa + EPT_PD as u64) | EPT_R | EPT_W | EPT_X);
-        wr(rgn_va + EPT_PD,   rgn_pa | EPT_R | EPT_W | EPT_X | EPT_PS);
-        let _ = EPT_PT; // not needed with a 2MiB leaf
+        wr(rgn_va + EPT_PD,   (rgn_pa + EPT_PT as u64) | EPT_R | EPT_W | EPT_X); // -> PT
+        for i in 0..REGION_PAGES {
+            let gpa = (i * 0x1000) as u64;
+            let hpa = rgn_pa + gpa;
+            wr(rgn_va + EPT_PT + i * 8, hpa | EPT_R | EPT_W | EPT_X);
+        }
+        // Guest page tables live in the same region and are addressed by GPA =
+        // region offset (they are within [0, 256KiB), covered by the EPT above).
 
-        // --- Guest page tables: identity guest-VA [0,2MiB) -> GPA [0,2MiB) via a
-        // 2MiB huge page, so guest RIP == GPA, and EPT then maps GPA -> rgn_pa. ---
-        wr(rgn_va + G_PML4, (rgn_pa + G_PDPT as u64) | P_PRESENT | P_WRITE);
-        wr(rgn_va + G_PDPT, (rgn_pa + G_PD as u64) | P_PRESENT | P_WRITE);
+        // --- Guest page tables: these are walked by the CPU as GUEST PHYSICAL
+        // addresses through EPT. Their entries must therefore contain GPAs (region
+        // OFFSETS like 0x5000), NOT host-physical (rgn_pa+...). Map guest-VA
+        // [0,2MiB) -> GPA [0,2MiB) identity via a 2MiB huge page (GPA 0 is 2MiB
+        // aligned). ---
+        wr(rgn_va + G_PML4, (G_PDPT as u64) | P_PRESENT | P_WRITE);
+        wr(rgn_va + G_PDPT, (G_PD as u64) | P_PRESENT | P_WRITE);
         wr(rgn_va + G_PD,   (0u64) | P_PRESENT | P_WRITE | P_HUGE);
         let _ = G_PT;
 
         // --- Guest code: `hlt` (0xF4) at GPA 0x8000 (= region offset 0x8000). ---
-        core::ptr::write_volatile((rgn_va + G_CODE) as *mut u8, 0xF4);
+        // Guest code: CPUID (0F A2) then HLT. HLT-exiting is NOT exposed to us under
+        // nested KVM (bit24 not in the nested allowed controls), so a bare HLT would
+        // halt the vCPU without exiting. CPUID always exits (reason 10) — the clean,
+        // unambiguous proof that VM-entry + guest execution + VM-exit all work.
+        core::ptr::write_volatile((rgn_va + G_CODE) as *mut u8, 0x0F);
+        core::ptr::write_volatile((rgn_va + G_CODE + 1) as *mut u8, 0xA2);
+        core::ptr::write_volatile((rgn_va + G_CODE + 2) as *mut u8, 0xF4);
     }
 
     // Capability MSRs.
@@ -242,8 +259,11 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, GUEST_CR0, cr0v);
     ok &= e::vcpu_vmwrite(slot, CTL_CR0_MASK, 0);
     ok &= e::vcpu_vmwrite(slot, CTL_CR0_SHADOW, 0);
-    // CR4: PAE=1 (long mode), VMXE=0. cr4 = (desired | FIXED0) & FIXED1.
-    let cr4v = 0x20u64; // EXACTLY the harness-validated value (PAE)
+    // CR4: PAE (bit5, long mode) + VMXE (bit13). Under nested KVM the L2 guest is
+    // itself in VMX operation, and nested_guest_cr4_valid requires
+    // VMXON_CR4_ALWAYSON = X86_CR4_VMXE (bit13) to be SET. Omitting VMXE is exactly
+    // what caused reason 33 (kvm_nested_vmenter_failed: !nested_guest_cr4_valid).
+    let cr4v = (1u64 << 5) | (1u64 << 13); // PAE | VMXE = 0x2020
     ok &= e::vcpu_vmwrite(slot, GUEST_CR4, cr4v);
     ok &= e::vcpu_vmwrite(slot, CTL_CR4_MASK, 0);
     // Guest CR3 = guest PML4 GPA (0x4000); EPT translates it to rgn_pa+0x4000.
@@ -274,7 +294,7 @@ pub extern "C" fn _start() -> ! {
     // Dump computed controls (lower 32 bits each) vs the TRUE_* low/high, to see
     // if any bit is outside the nested-allowed set.
 
-    let do_run = false;
+    let do_run = true;
     if do_run {
         let reason = e::vcpu_run(slot);
         if reason == u64::MAX {
@@ -283,9 +303,9 @@ pub extern "C" fn _start() -> ! {
         } else {
             e::log(ENTERED);
             e::log(0xDE02 | ((reason & 0xffff) << 16));
-            // Instruction-error field captured in last_exit_qual by the trampoline.
-            e::log(0xDE03 | ((e::vcpu_exitinfo(slot, 0) & 0xffff) << 16));
-            if reason == EXIT_HLT { e::log(0xDE0C); }
+            // reason 10 = CPUID: guest executed CPUID and VM-exited back to us.
+            // This is the end-to-end proof (VM-entry + execution + VM-exit).
+            if reason == 10 { e::log(0xDE0A); } // DE0A = guest ran (CPUID exit)
         }
     }
     e::exit(0);
