@@ -461,6 +461,10 @@ pub extern "C" fn _start() -> ! {
                 e::log(0xDE92u64 | (((info & 0xff) as u64) << 16));
                 e::log(0xDE93u64 | ((exc_rip & 0xffff) << 16));
                 e::log(0xDE94u64 | (((exc_rip >> 16) & 0xffff) << 16));
+                let gla = e::vcpu_vmread(slot, 0x640a); // guest linear address
+                e::log(0xDE9Au64 | ((gla & 0xffff) << 16));
+                e::log(0xDE9Bu64 | (((gla >> 16) & 0xffff) << 16));
+                e::log(0xDE9Cu64 | (((gla >> 32) & 0xffff) << 16));
                 break;
             }
             48 => {
