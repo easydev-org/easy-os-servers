@@ -82,18 +82,27 @@ const EVDESC: usize = 8; // bytes per virtio_input_event
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     e::log(UP);
-    let base = match e::device_map(DEV_SLOT) {
+    // Discover caps by kind+order (no hard-coded slots): init grants, in order,
+    // SharedPage#0=queue, #1=event pool, #2=cfg, #3=event ring; Notification#0=
+    // IRQ-wait (RECV), #1=signal-to-compositor (SEND); Device#0=MMIO.
+    let dev_slot = e::find_device().unwrap_or(DEV_SLOT);
+    let qslot = e::find_cap_nth(e::CAP_SHAREDPAGE, 0).unwrap_or(QPAGE_SLOT);
+    let evslot = e::find_cap_nth(e::CAP_SHAREDPAGE, 1).unwrap_or(EVPAGE_SLOT);
+    let cfgs = e::find_cap_nth(e::CAP_SHAREDPAGE, 2).unwrap_or(CFG_SLOT);
+    let rings = e::find_cap_nth(e::CAP_SHAREDPAGE, 3).unwrap_or(EVENT_SLOT);
+    let notif_irq = e::find_cap_nth(e::CAP_NOTIFICATION, 0).unwrap_or(NOTIF_SLOT);
+    let notif_sig = e::find_cap_nth(e::CAP_NOTIFICATION, 1).unwrap_or(IN_NOTIF_SLOT);
+    let base = match e::device_map(dev_slot) {
         Some(b) => b,
         None => { e::log(0xC0FF | (1 << 16)); e::exit(1); }
     };
-    let qphys = e::shared_phys(QPAGE_SLOT);
-    let qva = match e::map_shared(QPAGE_SLOT) {
+    let qphys = e::shared_phys(qslot);
+    let qva = match e::map_shared(qslot) {
         Some(v) => v,
         None => { e::log(0xC0FF | (2 << 16)); e::exit(1); }
     };
-    // Event buffer page: NQ slots of 8 bytes each (one per descriptor).
-    let evphys = e::shared_phys(EVPAGE_SLOT);
-    let evva = match e::map_shared(EVPAGE_SLOT) {
+    let evphys = e::shared_phys(evslot);
+    let evva = match e::map_shared(evslot) {
         Some(v) => v,
         None => { e::log(0xC0FF | (3 << 16)); e::exit(1); }
     };
@@ -151,12 +160,12 @@ pub extern "C" fn _start() -> ! {
     // Bind the device IRQ (GSI passed in the config page) to our Notification, then
     // BLOCK until the device raises an interrupt — fully event-driven input, the
     // way an OS virtio-input driver works (no busy-polling).
-    let evpage = e::map_shared(EVENT_SLOT);
+    let evpage = e::map_shared(rings);
     let mut gsi_valid = false;
-    if let Some(cfg) = e::map_shared(CFG_SLOT) {
+    if let Some(cfg) = e::map_shared(cfgs) {
         let gsi = unsafe { core::ptr::read_volatile(cfg as *const u64) } as u8;
         if gsi != 0xff {
-            gsi_valid = e::irq_bind(NOTIF_SLOT, gsi);
+            gsi_valid = e::irq_bind(notif_irq, gsi);
         }
     }
     e::log(if gsi_valid { 0xC0D1 } else { 0xC0D2 }); // IRQ bound / no IRQ
@@ -171,7 +180,7 @@ pub extern "C" fn _start() -> ! {
         // Diagnostic-tolerant drain: briefly wait for the IRQ, then poll the used
         // ring regardless (so an already-posted or missed-IRQ event is still read).
         if gsi_valid {
-            let _ = e::wait_notify(NOTIF_SLOT);
+            let _ = e::wait_notify(notif_irq);
         }
         // bounded poll so a missed notification doesn't lose the event
         let mut poll = 0u32;
@@ -207,7 +216,7 @@ pub extern "C" fn _start() -> ! {
                             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
                             core::ptr::write_volatile(p, seq.wrapping_add(1)); // publish seq last
                         }
-                        e::notify_bits(IN_NOTIF_SLOT, 1);
+                        e::notify_bits(notif_sig, 1);
                     }
                 }
                 unsafe {

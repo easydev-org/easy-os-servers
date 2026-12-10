@@ -62,7 +62,8 @@ impl Transport for EasyTransport {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     e::log(UP);
-    let fbbase = match e::region_map(FB_SLOT) {
+    let fbslot = e::find_region().unwrap_or(FB_SLOT);
+    let fbbase = match e::region_map(fbslot) {
         Some(v) => v,
         None => { e::log(ERR); e::exit(1); }
     };
@@ -86,7 +87,7 @@ pub extern "C" fn _start() -> ! {
             e::log(COMMITTED | (counter << 16));
             e::log(0xA002 | (hash << 16));
             // Wake the display driver: a new frame is ready to scan out.
-            e::notify_bits(FB_NOTIF_SLOT, 1);
+            e::notify_bits(e::find_cap_nth(e::CAP_NOTIFICATION, 1).unwrap_or(FB_NOTIF_SLOT), 1);
         }
         OutEvent::ProtocolError => e::log(ERR),
     };
@@ -101,10 +102,12 @@ pub extern "C" fn _start() -> ! {
     // Phase 2: live input loop. Block until the input driver signals an event,
     // read it from the shared ring, drive the session (click/move/key), re-render
     // and hand the new frame to the GPU. Fully event-driven.
-    let ev = match e::map_shared(INPUT_EVENT_SLOT) { Some(p) => p, None => e::exit(0) };
+    let evslot = e::find_cap_kind(e::CAP_SHAREDPAGE);
+    let ev = match evslot.and_then(|s| e::map_shared(s)) { Some(p) => p, None => e::exit(0) };
     let mut last_seq = unsafe { core::ptr::read_volatile(ev as *const u64) };
     loop {
-        let _bits = e::wait_notify(INPUT_NOTIF_SLOT);
+        let in_notif = e::find_cap_nth(e::CAP_NOTIFICATION, 0).unwrap_or(INPUT_NOTIF_SLOT);
+        let _bits = e::wait_notify(in_notif);
         let p = ev as *const u64;
         let seq = unsafe { core::ptr::read_volatile(p) };
         if seq == last_seq {
@@ -136,6 +139,6 @@ pub extern "C" fn _start() -> ! {
         }
         // Re-render and present the new frame to the GPU.
         let _h = sess.render_frame();
-        e::notify_bits(FB_NOTIF_SLOT, 1);
+        e::notify_bits(e::find_cap_nth(e::CAP_NOTIFICATION, 1).unwrap_or(FB_NOTIF_SLOT), 1);
     }
 }
