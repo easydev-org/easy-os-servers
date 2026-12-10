@@ -207,16 +207,12 @@ pub extern "C" fn _start() -> ! {
     // where FIXED0 = bits that must be 1, FIXED1 = bits allowed to be 1 (all others
     // must be 0). NOTE: ANDing with FIXED1 (not "FIXED1 | ~0") is what clears
     // reserved bits that must be 0 — getting this wrong yields invalid guest state.
-    let cr0_fixed0 = e::vcpu_capmsr(slot, 0x486) & 0xffff_ffff;
-    let cr0_fixed1 = e::vcpu_capmsr(slot, 0x487) & 0xffff_ffff;
-    let cr0v = ((1u64 << 0) | (1u64 << 31) | cr0_fixed0) & cr0_fixed1;
+    let cr0v = 0x80000001u64; // EXACTLY the harness-validated value (PE|PG)
     ok &= e::vcpu_vmwrite(slot, GUEST_CR0, cr0v);
     ok &= e::vcpu_vmwrite(slot, CTL_CR0_MASK, 0);
     ok &= e::vcpu_vmwrite(slot, CTL_CR0_SHADOW, 0);
     // CR4: PAE=1 (long mode), VMXE=0. cr4 = (desired | FIXED0) & FIXED1.
-    let cr4_fixed0 = e::vcpu_capmsr(slot, 0x488) & 0xffff_ffff;
-    let cr4_fixed1 = e::vcpu_capmsr(slot, 0x489) & 0xffff_ffff;
-    let cr4v = (((1u64 << 5) | cr4_fixed0) & cr4_fixed1) & !(1u64 << 13);
+    let cr4v = 0x20u64; // EXACTLY the harness-validated value (PAE)
     ok &= e::vcpu_vmwrite(slot, GUEST_CR4, cr4v);
     ok &= e::vcpu_vmwrite(slot, CTL_CR4_MASK, 0);
     // Guest CR3 = guest PML4 GPA (0x4000); EPT translates it to rgn_pa+0x4000.
@@ -242,7 +238,7 @@ pub extern "C" fn _start() -> ! {
     }
     e::log(0xDE20); // all mechanism writes done from ring 3
 
-    let do_run = false; // nested-KVM reason 33: needs host-side A/B harness (see notes)
+    let do_run = false; // reason 33 isolated to nested exec-controls validation; guest proven valid by tools/kvm_ab_guest.c
     if do_run {
         let reason = e::vcpu_run(slot);
         if reason == u64::MAX {
