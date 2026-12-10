@@ -205,7 +205,7 @@ pub extern "C" fn _start() -> ! {
         // which computes sum 1..100 = 5050, stores it at 0x9000, then CPUID-exits.
         // Demonstrates the guest establishing its own runtime environment and using
         // function calls — the shape a real kernel entry uses. ---
-        const KERNEL_ENTRY: u32 = 0x100000;
+const KERNEL_ENTRY: u32 = 0x100000;
         // If the kernel staged a Linux bzImage (its codestart begins with 0xFC =
         // CLD, the Linux decompressor), do NOT overwrite it with the test payload.
         let staged_first = unsafe { core::ptr::read_volatile((rgn_va + KERNEL_ENTRY as usize) as *const u8) };
@@ -505,6 +505,18 @@ pub extern "C" fn _start() -> ! {
                 e::log(0xDEB7u64 | ((rip64 & 0xffff) << 16)); e::log(0xDEB8 | (((rip64>>16)&0xffff)<<16)); e::log(0xDEB9 | (((rip64>>32)&0xffff)<<16)); e::log(0xDEBA | (((rip64>>48)&0xffff)<<16));
                 e::log(0xDE93u64 | ((erip & 0xffff) << 16));
                 e::log(0xDE94u64 | (((erip >> 16) & 0xffff) << 16));
+                let rsp = e::vcpu_vmread(slot, 0x681c);
+                let ssb = e::vcpu_vmread(slot, 0x680a);
+                let sss = e::vcpu_vmread(slot, 0x0804);
+                let ssar = e::vcpu_vmread(slot, 0x4804);
+                e::log(0xDFC0u64 | ((rsp & 0xffff) << 16)); e::log(0xDFC1 | (((rsp>>16)&0xffff)<<16)); e::log(0xDFD4 | (((rsp>>32)&0xffff)<<16)); e::log(0xDFD5 | (((rsp>>48)&0xffff)<<16));
+                e::log(0xDFC2u64 | ((ssb & 0xffff) << 16));
+                e::log(0xDFC3u64 | ((sss & 0xffff) << 16));
+                e::log(0xDFC4u64 | ((ssar & 0xffff) << 16));
+                // read 8 bytes at RSP (is it mapped/writable region?)
+                let rp = (rsp & 0x0fffffff) as usize;
+                let mut w=0u64; for b in 0..8 { w |= (unsafe{core::ptr::read_volatile((rgn_va+rp+b) as *const u8)} as u64)<<(b*8); }
+                e::log(0xDFC5u64 | ((w & 0xffff) << 16)); e::log(0xDFC6 | (((w>>16)&0xffff)<<16));
                 e::log(0xDE95u64 | (((erip>>32) & 0xffff) << 16));
                 e::log(0xDE96u64 | (((erip>>48) & 0xffff) << 16));
                 e::log(0xDE9Du64 | ((errc & 0xffff) << 16));   // PF error code
