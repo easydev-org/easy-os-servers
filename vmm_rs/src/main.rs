@@ -182,12 +182,12 @@ pub extern "C" fn _start() -> ! {
     // Guest 64-bit long mode, flat segments.
     let ar_data: u64 = 0xC093;
     let ar_code: u64 = 0xA09B; // P|S|code|L|G : 64-bit code
-    ok &= e::vcpu_vmwrite(slot, GUEST_CS_LIMIT, 0xFFFF_F000);
-    ok &= e::vcpu_vmwrite(slot, GUEST_DS_LIMIT, 0xFFFF_F000);
-    ok &= e::vcpu_vmwrite(slot, GUEST_ES_LIMIT, 0xFFFF_F000);
-    ok &= e::vcpu_vmwrite(slot, GUEST_SS_LIMIT, 0xFFFF_F000);
-    ok &= e::vcpu_vmwrite(slot, GUEST_FS_LIMIT, 0xFFFF_F000);
-    ok &= e::vcpu_vmwrite(slot, GUEST_GS_LIMIT, 0xFFFF_F000);
+    ok &= e::vcpu_vmwrite(slot, GUEST_CS_LIMIT, 0xFFFF_FFFF);
+    ok &= e::vcpu_vmwrite(slot, GUEST_DS_LIMIT, 0xFFFF_FFFF);
+    ok &= e::vcpu_vmwrite(slot, GUEST_ES_LIMIT, 0xFFFF_FFFF);
+    ok &= e::vcpu_vmwrite(slot, GUEST_SS_LIMIT, 0xFFFF_FFFF);
+    ok &= e::vcpu_vmwrite(slot, GUEST_FS_LIMIT, 0xFFFF_FFFF);
+    ok &= e::vcpu_vmwrite(slot, GUEST_GS_LIMIT, 0xFFFF_FFFF);
     ok &= e::vcpu_vmwrite(slot, GUEST_TR_LIMIT, 0x67);
     ok &= e::vcpu_vmwrite(slot, GUEST_CS_AR, ar_code);
     ok &= e::vcpu_vmwrite(slot, GUEST_DS_AR, ar_data);
@@ -196,7 +196,7 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, GUEST_FS_AR, ar_data);
     ok &= e::vcpu_vmwrite(slot, GUEST_GS_AR, ar_data);
     ok &= e::vcpu_vmwrite(slot, GUEST_TR_AR, 0x8B); // present, 32-bit busy TSS (usable)
-    ok &= e::vcpu_vmwrite(slot, 0x4820, 0x0000_0082); // GUEST_LDTR_AR (KVM default present LDT)
+    ok &= e::vcpu_vmwrite(slot, 0x4820, 0x0001_0002); // GUEST_LDTR_AR unusable (bit16)
     // GUEST_VMCS_LINK_POINTER is a single 64-bit field (0x2800). Write ~0 (=
     // INVALID_GPA, "no linked VMCS"). Do NOT also write 0x2801 (its high 32 bits
     // as a separate field) — that split would leave the pointer as 0x00000000_ffffffff
@@ -242,9 +242,9 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, GUEST_INTR, 0);
     ok &= e::vcpu_vmwrite(slot, GUEST_ACTIVITY, 0);
     ok &= e::vcpu_vmwrite(slot, 0x6816, 0); // GDTR base
-    ok &= e::vcpu_vmwrite(slot, 0x4810, 0); // GDTR limit
+    ok &= e::vcpu_vmwrite(slot, 0x4810, 0xFFFF); // GUEST_GDTR_LIMIT (must be >=7 for 64-bit)
     ok &= e::vcpu_vmwrite(slot, 0x6818, 0); // IDTR base
-    ok &= e::vcpu_vmwrite(slot, 0x4812, 0); // IDTR limit
+    ok &= e::vcpu_vmwrite(slot, 0x4812, 0xFFFF); // GUEST_IDTR_LIMIT
     // Guest RIP = GPA 0x8000 (identity via guest PT + EPT).
     ok &= e::vcpu_vmwrite(slot, GUEST_RIP, G_CODE as u64);
 
