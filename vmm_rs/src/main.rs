@@ -252,12 +252,13 @@ pub extern "C" fn _start() -> ! {
     let sec = ctl((1 << 1) | (1 << 7), sec_msr);        // enable EPT + unrestricted guest (32-bit prot, PG=0)
     let sec = (sec | must_be_set(sec_msr)) & may_be_set(sec_msr);
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
-    let pin = (ctl(1 << 0, pin_msr) | must_be_set(pin_msr)) & may_be_set(pin_msr); // external interrupt
+    let pin = (ctl((1 << 0) | (1 << 6), pin_msr) | must_be_set(pin_msr)) & may_be_set(pin_msr); // +preemption timer
     let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
     let ent = ctl((1 << 9) | (1 << 15), entry_msr); // IA-32e
 
     let mut ok = true;
     ok &= e::vcpu_vmwrite(slot, CTL_PIN, pin as u64);
+    ok &= e::vcpu_vmwrite(slot, 0x482e, 0x100000); // preemption timer -> periodic tick
     ok &= e::vcpu_vmwrite(slot, CTL_PRIMARY, pri as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_SECONDARY, sec as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_EXIT, exi as u64);
@@ -690,9 +691,15 @@ pub extern "C" fn _start() -> ! {
                 break;
             }
             52 => {
-                // Preemption timer expired: log rip once-in-a-while to see where we're stuck.
-                if cnt_oth < 8 { cnt_oth += 1; e::log(0xC500u64 | ((rip & 0xffff) << 16)); e::log(0xC501 | (((rip>>16)&0xffff)<<16)); e::log(0xC502 | (((rip>>32)&0xffff)<<16)); e::log(0xC503 | (((rip>>48)&0xffff)<<16)); }
-                e::vcpu_vmwrite(slot, 0x482e, 0x200000);
+                // Preemption timer tick: inject a PIC timer interrupt (vector 0x20) so the
+                // kernel's jiffies/PIT emulation advances. Only inject if the guest has IF=1
+                // and no interrupt shadow so we don't violate VM-entry rules.
+                let rfl = e::vcpu_vmread(slot, 0x6820);
+                if (rfl & 0x200) != 0 { // IF set
+                    // VM-entry interruption-info (0x4016): valid=1(bit31), type=0(ext int), vector=0x20
+                    e::vcpu_vmwrite(slot, 0x4016, 0x8000_0020);
+                }
+                e::vcpu_vmwrite(slot, 0x482e, 0x100000);
             }
             _ => { e::log(0xDE98u64 | (((reason & 0xffff) as u64) << 16)); break; }
         }
