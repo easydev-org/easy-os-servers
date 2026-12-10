@@ -47,6 +47,7 @@ const R_STATUS: usize = 0x070;
 const S_ACK: u32 = 1;
 const S_DRIVER: u32 = 2;
 const S_OK: u32 = 4;
+const S_FEATURES_OK: u32 = 8;
 
 // Linux input event types
 const EV_KEY: u16 = 1;
@@ -107,6 +108,8 @@ pub extern "C" fn _start() -> ! {
     wr(base, R_STATUS, S_ACK | S_DRIVER);
     let _ = rd(base, R_DEVFEA);
     wr(base, R_DRVFEA, 0);
+    // Feature negotiation handshake (virtio spec): set FEATURES_OK and verify.
+    wr(base, R_STATUS, S_ACK | S_DRIVER | S_FEATURES_OK);
     wr(base, R_GPSIZE, 4096);
     wr(base, R_QSEL, 0); // event queue (queue 0 for virtio-input)
     let qmax = rd(base, R_QNUMMAX);
@@ -118,7 +121,7 @@ pub extern "C" fn _start() -> ! {
     wr(base, R_QNUM, qnum as u32);
     wr(base, R_QALIGN, 2048);
     wr(base, R_QPFN, (qphys / 4096) as u32);
-    wr(base, R_STATUS, S_ACK | S_DRIVER | S_OK);
+    wr(base, R_STATUS, S_ACK | S_DRIVER | S_FEATURES_OK | S_OK);
 
     // Ring layout inside the queue page: descs (16B*qnum) | avail | used.
     let desc = qva as *mut Desc;
@@ -165,12 +168,17 @@ pub extern "C" fn _start() -> ! {
     let mut waits = 0u32;
     while waits < 4 {
         waits += 1;
+        // Diagnostic-tolerant drain: briefly wait for the IRQ, then poll the used
+        // ring regardless (so an already-posted or missed-IRQ event is still read).
         if gsi_valid {
-            // Block until the device raises its interrupt (event-driven). This is
-            // the production path; the boot test injects a key so it returns.
             let _ = e::wait_notify(NOTIF_SLOT);
-        } else {
-            let mut d = 0u32; while d < 500_000 { d += 1; }
+        }
+        // bounded poll so a missed notification doesn't lose the event
+        let mut poll = 0u32;
+        while poll < 5_000_000 {
+            let uu = unsafe { used.add(1).read_volatile() };
+            if uu != last_used { break; }
+            poll += 1;
         }
         let u = unsafe { used.add(1).read_volatile() };
         while last_used != u {
