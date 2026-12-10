@@ -233,7 +233,7 @@ pub extern "C" fn _start() -> ! {
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
     let pin = (ctl(1 << 0, pin_msr) | must_be_set(pin_msr)) & may_be_set(pin_msr);
     let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
-    let ent = ctl(1 << 15, entry_msr); // load EFER
+    let ent = ctl((1 << 9) | (1 << 15), entry_msr); // IA-32e + LOAD_IA32_EFER
 
     let mut ok = true;
     ok &= e::vcpu_vmwrite(slot, CTL_PIN, pin as u64);
@@ -247,7 +247,7 @@ pub extern "C" fn _start() -> ! {
 
     // Guest 64-bit long mode, flat segments.
     let ar_data: u64 = 0xC093;
-    let ar_code: u64 = 0xC09B; // 32-bit code D
+    let ar_code: u64 = 0xA09B; // 64-bit code L
     ok &= e::vcpu_vmwrite(slot, GUEST_CS_LIMIT, 0xFFFF_FFFF);
     ok &= e::vcpu_vmwrite(slot, GUEST_DS_LIMIT, 0xFFFF_FFFF);
     ok &= e::vcpu_vmwrite(slot, GUEST_ES_LIMIT, 0xFFFF_FFFF);
@@ -304,7 +304,7 @@ pub extern "C" fn _start() -> ! {
     // CR0 = PE(bit0) | NE(bit5) | PG(bit31). NE is REQUIRED by VMX (guest CR0.NE
     // must be 1) — omitting it is "invalid guest state" -> reason 33. The inner
     // working KVM reports CR0=0x80000021 (note bit5). 0x21 low bits = PE|NE.
-    let cr0v = 0x0000_0021u64; // PE|NE, PG=0
+    let cr0v = 0x8000_0021u64; // PE|NE|PG
     ok &= e::vcpu_vmwrite(slot, GUEST_CR0, cr0v);
     ok &= e::vcpu_vmwrite(slot, CTL_CR0_MASK, 0);
     ok &= e::vcpu_vmwrite(slot, CTL_CR0_SHADOW, 0);
@@ -312,7 +312,7 @@ pub extern "C" fn _start() -> ! {
     // itself in VMX operation, and nested_guest_cr4_valid requires
     // VMXON_CR4_ALWAYSON = X86_CR4_VMXE (bit13) to be SET. Omitting VMXE is exactly
     // what caused reason 33 (kvm_nested_vmenter_failed: !nested_guest_cr4_valid).
-    let cr4v = 1u64 << 13; // VMXE only
+    let cr4v = (1u64 << 5) | (1u64 << 13); // PAE|VMXE
     ok &= e::vcpu_vmwrite(slot, GUEST_CR4, cr4v);
     // Nested KVM requires L2's CR4.VMXE (bit13) to be permanently set
     // (nested_guest_cr4_valid). Linux's own CR4 writes (e.g. `and 0x1060; mov cr4`)
@@ -330,13 +330,13 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, 0x4004, exc_bitmap as u64); // CTL_EXCEPTION_BITMAP
     // EFER: LME=1 and LMA=1. With the "IA-32e mode guest" entry control set, the
     // guest-state EFER.LMA must be 1 (SDM 26.3.1.4) — LMA=0 is invalid guest state.
-    ok &= e::vcpu_vmwrite(slot, 0x2806, 0); // EFER: 0
+    ok &= e::vcpu_vmwrite(slot, 0x2806, (1u64<<8)|(1u64<<10)); // LME|LMA
     // GUEST_IA32_PAT: the architectural default. KVM always sets this; leaving it 0
     // is an invalid PAT value and can fail VM-entry when PAT is loaded/used.
     ok &= e::vcpu_vmwrite(slot, 0x2804, 0x0007_0406_0007_0406);
     ok &= e::vcpu_vmwrite(slot, GUEST_RFLAGS, 0x2);
     ok &= e::vcpu_vmwrite(slot, 0x681A, 0x400); // DR7
-    ok &= e::vcpu_vmwrite(slot, GUEST_RSP, G_STACK as u64);
+    ok &= e::vcpu_vmwrite(slot, GUEST_RSP, 0x3a03f48u64);
     ok &= e::vcpu_vmwrite(slot, GUEST_INTR, 0);
     ok &= e::vcpu_vmwrite(slot, GUEST_ACTIVITY, 0);
     ok &= e::vcpu_vmwrite(slot, 0x6816, 0); // GDTR base
@@ -344,7 +344,7 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, 0x6818, 0); // IDTR base
     ok &= e::vcpu_vmwrite(slot, 0x4812, 0xFFFF); // GUEST_IDTR_LIMIT
     // Guest RIP = GPA 0x8000 (identity via guest PT + EPT).
-    ok &= e::vcpu_vmwrite(slot, GUEST_RIP, 0x100000); // bzImage pm entry
+    ok &= e::vcpu_vmwrite(slot, GUEST_RIP, 0x3f26440); // direct startup_64
 
     if !ok {
         e::log(FAIL | (3 << 16));
@@ -405,14 +405,28 @@ pub extern "C" fn _start() -> ! {
                 // WRMSR: index=ECX, value=EAX:EDX. EFER must go to VMCS guest EFER
                 // (gates long mode); other MSRs via the kernel MSR writer.
                 let msr = e::vcpu_getgpr(slot, RCX) as u32;
+                e::log(0xDE80u64 | ((msr as u64 & 0xffff) << 16));
                 let val = (e::vcpu_getgpr(slot, RAX) & 0xffff_ffff)
                         | ((e::vcpu_getgpr(slot, RDX) & 0xffff_ffff) << 32);
-                if msr == 0xc0000080 {
-                    let cur = e::vcpu_vmread(slot, 0x2806);
-                    let new = (cur & (1 << 10)) | (val & !(1u64 << 10)); // keep LMA
-                    e::vcpu_vmwrite(slot, 0x2806, new);
-                } else {
-                    e::msr_write(msr, val);
+                match msr {
+                    0xc0000080 => { // EFER: write VMCS guest EFER (keep LMA hw-owned)
+                        let cur = e::vcpu_vmread(slot, 0x2806);
+                        let new = (cur & (1 << 10)) | (val & !(1u64 << 10));
+                        e::vcpu_vmwrite(slot, 0x2806, new);
+                    }
+                    0xc0000101 => { // GS_BASE: write VMCS GUEST_GS_BASE (0x6810), NOT host
+                        e::vcpu_vmwrite(slot, 0x6810, val);
+                    }
+                    0xc0000102 => { // KERNEL_GS_BASE: store in guest_kernel_gs (VMCS 0x2808)
+                        e::vcpu_vmwrite(slot, 0x2808, val);
+                    }
+                    0xc0000100 => { // FS_BASE: VMCS GUEST_FS_BASE (0x680e)
+                        e::vcpu_vmwrite(slot, 0x680e, val);
+                    }
+                    _ => {
+                        // Other MSRs: emulate read-back only (writing host MSRs from a
+                        // guest is unsafe and usually wrong). Store nothing for now.
+                    }
                 }
                 e::vcpu_vmwrite(slot, 0x681e, rip + 2);
             }
