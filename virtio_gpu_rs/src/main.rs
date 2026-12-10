@@ -30,7 +30,7 @@ const QPAGE_SLOT: usize = 2;
 const FB_SLOT: usize = 3;
 // Notification (RECV) the compositor signals after each composed frame; the GPU
 // driver blocks here and presents on wake — event-driven, like an OS page-flip.
-const FB_NOTIF_SLOT: usize = 4;
+// display-ready notification is discovered by kind at runtime
 
 const W: u32 = 1920;
 const H: u32 = 1080;
@@ -236,23 +236,35 @@ const ERR: u64 = 0xB0FF;
 pub extern "C" fn _start() -> ! {
     e::log(UP);
 
-    // The kernel already granted the virtio-gpu Device capability at cap slot
-    // DEV_SLOT (1). Just map its MMIO window.
-    let dev = DEV_SLOT;
+    // Discover our caps BY KIND (no hard-coded slot numbers), so init can grant
+    // them in any slot order per the declarative manifest. Each kind is unique
+    // here: Device (MMIO), SharedPage (control queue), SharedRegion (framebuffer).
+    let dev = match e::find_device() {
+        Some(s) => s,
+        None => { e::log(ERR | (1 << 16)); e::exit(1); }
+    };
     let base = match e::device_map(dev) {
         Some(b) => b,
         None => { e::log(ERR | (2 << 16)); e::exit(1); }
     };
-    let qphys = e::shared_phys(QPAGE_SLOT);
-    let qva = match e::map_shared(QPAGE_SLOT) {
+    let qslot = match e::find_shared_page() {
+        Some(s) => s,
+        None => { e::log(ERR | (3 << 16)); e::exit(1); }
+    };
+    let qphys = e::shared_phys(qslot);
+    let qva = match e::map_shared(qslot) {
         Some(v) => v,
         None => { e::log(ERR | (3 << 16)); e::exit(1); }
     };
-    let fbva = match e::region_map(FB_SLOT) {
+    let fbslot = match e::find_region() {
+        Some(s) => s,
+        None => { e::log(ERR | (4 << 16)); e::exit(1); }
+    };
+    let fbva = match e::region_map(fbslot) {
         Some(v) => v,
         None => { e::log(ERR | (4 << 16)); e::exit(1); }
     };
-    let fbp = e::region_phys(FB_SLOT);
+    let fbp = e::region_phys(fbslot);
 
     let mut gpu = match Gpu::setup(base, qphys, qva) {
         Some(g) => g,
@@ -350,9 +362,10 @@ pub extern "C" fn _start() -> ! {
     // already did one initial present above; this proves the notification path.
     let mut frames = 0u64;
     let mut guard = 0u32;
+    let notif = e::find_notification().unwrap_or(0);
     while guard < 8 {
         guard += 1;
-        let bits = e::wait_notify(FB_NOTIF_SLOT);
+        let bits = if notif != 0 { e::wait_notify(notif) } else { 1 };
         if bits & 1 != 0 {
             if gpu.present(gx, gy) {
                 frames += 1;
