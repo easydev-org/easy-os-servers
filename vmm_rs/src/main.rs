@@ -231,7 +231,7 @@ pub extern "C" fn _start() -> ! {
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
     let pin = (ctl(1 << 0, pin_msr) | must_be_set(pin_msr)) & may_be_set(pin_msr);
     let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
-    let ent = ctl(1 << 15, entry_msr); // load EFER
+    let ent = ctl((1 << 9) | (1 << 15), entry_msr); // IA-32e
 
     let mut ok = true;
     ok &= e::vcpu_vmwrite(slot, CTL_PIN, pin as u64);
@@ -245,7 +245,7 @@ pub extern "C" fn _start() -> ! {
 
     // Guest 64-bit long mode, flat segments.
     let ar_data: u64 = 0xC093;
-    let ar_code: u64 = 0xC09B; // 32-bit code D
+    let ar_code: u64 = 0xA09B; // 64-bit L
     ok &= e::vcpu_vmwrite(slot, GUEST_CS_LIMIT, 0xFFFF_FFFF);
     ok &= e::vcpu_vmwrite(slot, GUEST_DS_LIMIT, 0xFFFF_FFFF);
     ok &= e::vcpu_vmwrite(slot, GUEST_ES_LIMIT, 0xFFFF_FFFF);
@@ -302,7 +302,7 @@ pub extern "C" fn _start() -> ! {
     // CR0 = PE(bit0) | NE(bit5) | PG(bit31). NE is REQUIRED by VMX (guest CR0.NE
     // must be 1) — omitting it is "invalid guest state" -> reason 33. The inner
     // working KVM reports CR0=0x80000021 (note bit5). 0x21 low bits = PE|NE.
-    let cr0v = 0x0000_0021u64; // PE|NE, PG=0
+    let cr0v = 0x8000_0021u64; // PE|NE|PG
     ok &= e::vcpu_vmwrite(slot, GUEST_CR0, cr0v);
     ok &= e::vcpu_vmwrite(slot, CTL_CR0_MASK, 0);
     ok &= e::vcpu_vmwrite(slot, CTL_CR0_SHADOW, 0);
@@ -310,7 +310,7 @@ pub extern "C" fn _start() -> ! {
     // itself in VMX operation, and nested_guest_cr4_valid requires
     // VMXON_CR4_ALWAYSON = X86_CR4_VMXE (bit13) to be SET. Omitting VMXE is exactly
     // what caused reason 33 (kvm_nested_vmenter_failed: !nested_guest_cr4_valid).
-    let cr4v = 1u64 << 13; // VMXE only
+    let cr4v = (1u64 << 5) | (1u64 << 13); // PAE|VMXE
     ok &= e::vcpu_vmwrite(slot, GUEST_CR4, cr4v);
     // Nested KVM requires L2's CR4.VMXE (bit13) to be permanently set
     // (nested_guest_cr4_valid). Linux's own CR4 writes (e.g. `and 0x1060; mov cr4`)
@@ -324,17 +324,17 @@ pub extern "C" fn _start() -> ! {
     // Exception bitmap: trap #DE(0), #UD(6), #GP(13), #PF(14) and #AC(17) so a guest
     // fault reaches us as reason 0 with the vector (instead of silently triple-
     // faulting), letting us see what Linux trips on. We re-inject it afterwards.
-    let exc_bitmap: u32 = (1 << 0) | (1 << 6) | (1 << 13) | (1 << 14) | (1 << 17);
+    let exc_bitmap: u32 = 1 << 6; // trap only #UD; let guest handle its own #PF/#GP via its IDT
     ok &= e::vcpu_vmwrite(slot, 0x4004, exc_bitmap as u64); // CTL_EXCEPTION_BITMAP
     // EFER: LME=1 and LMA=1. With the "IA-32e mode guest" entry control set, the
     // guest-state EFER.LMA must be 1 (SDM 26.3.1.4) — LMA=0 is invalid guest state.
-    ok &= e::vcpu_vmwrite(slot, 0x2806, 0); // EFER: 0
+    ok &= e::vcpu_vmwrite(slot, 0x2806, (1u64<<8)|(1u64<<10)); // LME|LMA
     // GUEST_IA32_PAT: the architectural default. KVM always sets this; leaving it 0
     // is an invalid PAT value and can fail VM-entry when PAT is loaded/used.
     ok &= e::vcpu_vmwrite(slot, 0x2804, 0x0007_0406_0007_0406);
     ok &= e::vcpu_vmwrite(slot, GUEST_RFLAGS, 0x2);
     ok &= e::vcpu_vmwrite(slot, 0x681A, 0x400); // DR7
-    ok &= e::vcpu_vmwrite(slot, GUEST_RSP, G_STACK as u64);
+    ok &= e::vcpu_vmwrite(slot, GUEST_RSP, 0x3a03f48u64);
     ok &= e::vcpu_vmwrite(slot, GUEST_INTR, 0);
     ok &= e::vcpu_vmwrite(slot, GUEST_ACTIVITY, 0);
     ok &= e::vcpu_vmwrite(slot, 0x6816, 0); // GDTR base
@@ -342,7 +342,7 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, 0x6818, 0); // IDTR base
     ok &= e::vcpu_vmwrite(slot, 0x4812, 0xFFFF); // GUEST_IDTR_LIMIT
     // Guest RIP = GPA 0x8000 (identity via guest PT + EPT).
-    ok &= e::vcpu_vmwrite(slot, GUEST_RIP, 0x100000); // bzImage pm entry
+    ok &= e::vcpu_vmwrite(slot, GUEST_RIP, 0x3f26440u64); // LOW phys startup_64
 
     if !ok {
         e::log(FAIL | (3 << 16));
@@ -385,9 +385,12 @@ pub extern "C" fn _start() -> ! {
                 let sub  = e::vcpu_getgpr(slot, RCX) as u32;
                 e::log(0xDE40u64 | ((leaf as u64 & 0xffff) << 16));
                 e::log(0xDE41u64 | ((((leaf as u64) >> 16) & 0xffff) << 16));
-                let (a,b,c,d): (u32,u32,u32,u32);
+                let (mut a,b,mut c,mut d): (u32,u32,u32,u32);
                 unsafe { core::arch::asm!("push rbx","cpuid","mov {ebx:e},ebx","pop rbx",
                     inout("eax") leaf => a, inout("ecx") sub => c, ebx = out(reg) b, out("edx") d); }
+                // Hide the KVM hypervisor: clear CPUID.1:ECX bit31 (hypervisor present) so
+                // Linux does not try kvmclock (which needs host MSRs our guest can't read).
+                if leaf == 1 { c &= !(1u32 << 31); }
                 e::vcpu_setgpr(slot, RAX, a as u64);
                 e::vcpu_setgpr(slot, RBX, b as u64);
                 e::vcpu_setgpr(slot, RCX, c as u64);
@@ -535,16 +538,15 @@ pub extern "C" fn _start() -> ! {
                 e::log(0xE015u64 | (((w >> 32) & 0xffff) << 16));
                 e::log(0xE016u64 | (((w >> 48) & 0xffff) << 16));
                 let gla = e::vcpu_vmread(slot, 0x640a);
-                e::log(0xE01Bu64 | ((gla & 0xffff) << 16)); e::log(0xE01C | (((gla>>16)&0xffff)<<16)); e::log(0xE01D | (((gla>>32)&0xffff)<<16));
-                // dump GP regs (clean unique tags E060+)
-                for (i,idx) in [0u64,3,1,2,6,7,5,8].iter().enumerate() {
-                    let gv = e::vcpu_getgpr(slot, *idx);
-                    let base = 0xE060u64 + (i as u64)*4;
-                    e::log(base | ((gv & 0xffff) << 16));
-                    e::log(base+1 | (((gv>>16)&0xffff)<<16));
-                    e::log(base+2 | (((gv>>32)&0xffff)<<16));
-                    e::log(base+3 | (((gv>>48)&0xffff)<<16));
-                }
+                let r12 = e::vcpu_getgpr(slot, 12);
+                let r13 = e::vcpu_getgpr(slot, 13);
+                let idtb = e::vcpu_vmread(slot, 0x6818);
+                let idtl = e::vcpu_vmread(slot, 0x4812);
+                e::log(0xFA00u64 | ((gla & 0xffff) << 16)); e::log(0xFA01u64 | (((gla>>16)&0xffff)<<16)); e::log(0xFA02u64 | (((gla>>32)&0xffff)<<16)); e::log(0xFA03u64 | (((gla>>48)&0xffff)<<16));
+                e::log(0xFA04u64 | ((r12 & 0xffff) << 16)); e::log(0xFA05u64 | (((r12>>16)&0xffff)<<16)); e::log(0xFA06u64 | (((r12>>32)&0xffff)<<16)); e::log(0xFA07u64 | (((r12>>48)&0xffff)<<16));
+                e::log(0xFA08u64 | ((r13 & 0xffff) << 16)); e::log(0xFA09u64 | (((r13>>16)&0xffff)<<16)); e::log(0xFA0Au64 | (((r13>>32)&0xffff)<<16)); e::log(0xFA0Bu64 | (((r13>>48)&0xffff)<<16));
+                e::log(0xFA0Cu64 | ((idtb & 0xffff) << 16)); e::log(0xFA0Du64 | (((idtb>>16)&0xffff)<<16)); e::log(0xFA0Eu64 | (((idtb>>32)&0xffff)<<16));
+                e::log(0xFA0Fu64 | ((idtl & 0xffff) << 16));
                 e::log(0xE017u64 | (((ridx as u64) & 0xffff) << 16));
                 // dump last 24 rips (ring[ridx-24..ridx])
                 for k in 0..24usize {
