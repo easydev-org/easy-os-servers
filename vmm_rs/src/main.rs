@@ -252,13 +252,12 @@ pub extern "C" fn _start() -> ! {
     let sec = ctl((1 << 1) | (1 << 7), sec_msr);        // enable EPT + unrestricted guest (32-bit prot, PG=0)
     let sec = (sec | must_be_set(sec_msr)) & may_be_set(sec_msr);
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
-    let pin = (ctl((1 << 0) | (1 << 6), pin_msr) | must_be_set(pin_msr)) & may_be_set(pin_msr); // +preemption timer
+    let pin = (ctl(1 << 0, pin_msr) | must_be_set(pin_msr)) & may_be_set(pin_msr); // external interrupt
     let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
     let ent = ctl((1 << 9) | (1 << 15), entry_msr); // IA-32e
 
     let mut ok = true;
     ok &= e::vcpu_vmwrite(slot, CTL_PIN, pin as u64);
-    ok &= e::vcpu_vmwrite(slot, 0x482e, 0x2000); // preemption timer (small)
     ok &= e::vcpu_vmwrite(slot, CTL_PRIMARY, pri as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_SECONDARY, sec as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_EXIT, exi as u64);
@@ -650,9 +649,6 @@ pub extern "C" fn _start() -> ! {
                 let port = ((q >> 16) & 0xffff) as u16;
                 let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 1 } else { l } };
                 let rax = e::vcpu_getgpr(slot, 0);
-                if port >= 0x40 && port <= 0x43 {
-                    if spin_log < 40 { spin_log += 1; e::log(0xC600u64 | (((port as u64) & 0xffff) << 16)); e::log(0xC601u64 | (((is_in as u64) & 0xffff) << 16)); e::log(0xC602u64 | ((rax & 0xff) << 16)); }
-                }
                 if port == 0x70 && !is_in {
                     rtc_index = (rax & 0xff) as u8;
                 } else if port == 0x71 && is_in {
@@ -734,8 +730,6 @@ pub extern "C" fn _start() -> ! {
                 // and no interrupt shadow so we don't violate VM-entry rules.
                 let rfl = e::vcpu_vmread(slot, 0x6820);
                 let ifset = (rfl & 0x200) != 0;
-                cnt_oth += 1;
-                if (cnt_oth & 0x1f) == 0 && spin_log < 20 { spin_log += 1; let rp = e::vcpu_vmread(slot, 0x681e); e::log(0xC500u64 | ((rp & 0xffff) << 16)); e::log(0xC501 | (((rp>>16)&0xffff)<<16)); e::log(0xC502 | (((rp>>32)&0xffff)<<16)); e::log(0xC503 | (((rp>>48)&0xffff)<<16)); }
                 if ifset {
                     e::vcpu_vmwrite(slot, 0x4016, 0x8000_0020);
                 }
@@ -745,45 +739,5 @@ pub extern "C" fn _start() -> ! {
         }
     }
     let _ = hlt;
-    e::log(0xC100u64 | (((exit_idx as u64) & 0xffff) << 16));
-    for k in 0..24usize {
-        if exit_idx >= 24 {
-            let rv = exit_ring[(exit_idx - 24 + k) % 24];
-            e::log((0xC110u64 + k as u64) | ((rv & 0xffff) << 16));
-            e::log((0xC120u64 + k as u64) | (((rv >> 16) & 0xffff) << 16));
-            e::log((0xC130u64 + k as u64) | (((rv >> 32) & 0xffff) << 16));
-            e::log((0xC140u64 + k as u64) | (((rv >> 48) & 0xffff) << 16));
-        }
-    }
-
-    let _ = hlt;
-    e::log(0xC400u64 | (((cnt_a as u64)&0xffff)<<16));
-    e::log(0xC401u64 | (((cnt_1f as u64)&0xffff)<<16));
-    e::log(0xC402u64 | (((cnt_20 as u64)&0xffff)<<16));
-    e::log(0xC403u64 | (((cnt_30 as u64)&0xffff)<<16));
-    e::log(0xC404u64 | (((cnt_48 as u64)&0xffff)<<16));
-    e::log(0xC405u64 | (((cnt_12 as u64)&0xffff)<<16));
-    e::log(0xC406u64 | (((cnt_oth as u64)&0xffff)<<16));
-    e::log(0xC407u64 | (((n as u64)&0xffff)<<16));
-    e::log(0xC200u64 | (((exit_idx as u64) & 0xffff) << 16));
-    for k in 0..16usize {
-        if exit_idx >= 16 {
-            let rv = exit_ring[(exit_idx - 16 + k) % 24];
-            e::log((0xC210u64 + k as u64) | ((rv & 0xffff) << 16));
-            e::log((0xC220u64 + k as u64) | (((rv >> 16) & 0xffff) << 16));
-            e::log((0xC230u64 + k as u64) | (((rv >> 32) & 0xffff) << 16));
-            e::log((0xC240u64 + k as u64) | (((rv >> 48) & 0xffff) << 16));
-        }
-    }
-    e::log(0xE020u64 | (((ridx as u64) & 0xffff) << 16));
-    for k in 0..32usize {
-        if ridx >= 32 {
-            let rv = ring[(ridx - 32 + k) % 512];
-            e::log((0xE100u64 + k as u64) | ((rv & 0xffff) << 16));
-            e::log((0xE200u64 + k as u64) | (((rv >> 16) & 0xffff) << 16));
-            e::log((0xE300u64 + k as u64) | (((rv >> 32) & 0xffff) << 16));
-            e::log((0xE400u64 + k as u64) | (((rv >> 48) & 0xffff) << 16));
-        }
-    }
     e::exit(0);
 }
