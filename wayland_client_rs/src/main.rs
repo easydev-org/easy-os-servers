@@ -26,7 +26,13 @@ pub extern "C" fn _start() -> ! {
     c.get_registry();
     c.bind(1, b"wl_compositor\0", 4);
     c.bind(2, b"wl_shm\0", 1);
-    c.create_surface();
+    c.bind(5, b"xdg_wm_base\0", 5);
+    let surf = c.create_surface();
+    // Desktop-window role: xdg_surface + xdg_toplevel with a title/app_id.
+    c.get_xdg_surface(surf);
+    c.get_toplevel();
+    c.set_title(b"easy-demo\0");
+    c.set_app_id(b"org.easy.demo\0");
     c.create_pool(0, 32 * 32 * 4);
     let _buf = c.create_buffer(0, 32, 32, 128, 1 /* XRGB8888 */);
     c.attach(c.buffer, 0, 0);
