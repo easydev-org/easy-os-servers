@@ -483,5 +483,6 @@ pub extern "C" fn _start() -> ! {
         }
     }
     let _ = hlt;
+    let _ = hlt;
     e::exit(0);
 }
