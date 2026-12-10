@@ -134,7 +134,7 @@ pub extern "C" fn _start() -> ! {
         // aligned to the page size; rgn_pa is only 4K-aligned, so a 2MiB leaf is
         // INVALID and causes an EPT violation on first access). 4-level walk:
         // PML4->PDPT->PD->PT, each PT entry maps one 4K page GPA->HPA. ---
-        const REGION_PAGES: usize = 64; // 256 KiB region
+        const REGION_PAGES: usize = 1024; // 4 MiB region (holds a payload at 1 MiB)
         wr(rgn_va + EPT_PML4, (rgn_pa + EPT_PDPT as u64) | EPT_R | EPT_W | EPT_X);
         wr(rgn_va + EPT_PDPT, (rgn_pa + EPT_PD as u64) | EPT_R | EPT_W | EPT_X);
         wr(rgn_va + EPT_PD,   (rgn_pa + EPT_PT as u64) | EPT_R | EPT_W | EPT_X); // -> PT
@@ -156,10 +156,13 @@ pub extern "C" fn _start() -> ! {
         wr(rgn_va + G_PD,   (0u64) | P_PRESENT | P_WRITE | P_HUGE);
         let _ = G_PT;
 
-        // --- Guest code at GPA 0x8000: reads VMM-provided input (count at 0xA000,
-        // ints at 0xA008..), sums them in a loop, stores the result at 0x9000, and
-        // CPUID-exits. This proves a VM<->VMM DATA CHANNEL: the guest consumes data
-        // the VMM placed in guest memory (as a real driver/OS would). ---
+        // --- "Kernel" payload loaded by the VMM at GPA 0x100000 (1 MiB), the place
+        // a Linux bzImage would be loaded. The VMM copies a small program image
+        // there and sets GUEST_RIP = 0x100000, so the guest starts executing at the
+        // loaded image entry (not a fixed 0x8000). The program reads VMM-provided
+        // input (count at 0xA000, ints at 0xA008..), sums them, stores at 0x9000,
+        // CPUID-exits. This demonstrates load-a-payload-then-run. ---
+        const KERNEL_ENTRY: u32 = 0x100000;
         let code = [
             0x8B, 0x0C, 0x25, 0x00, 0xA0, 0x00, 0x00, // mov ecx,[0xA000]  ; count
             0x31, 0xC0,                               // xor eax,eax
@@ -172,10 +175,9 @@ pub extern "C" fn _start() -> ! {
             0x0F, 0xA2, 0xF4,                         // cpuid ; hlt
         ];
         for (i, b) in code.iter().enumerate() {
-            core::ptr::write_volatile((rgn_va + G_CODE + i) as *mut u8, *b);
+            core::ptr::write_volatile((rgn_va + KERNEL_ENTRY as usize + i) as *mut u8, *b);
         }
-        // VMM-provided input in guest memory: count=10 at 0xA000, then 1..10 at
-        // 0xA008.. (guest sums them -> 55).
+        // VMM-provided input: count=10 at 0xA000, data 10,20,...,100 at 0xA008..
         core::ptr::write_volatile((rgn_va + 0xA000) as *mut u32, 10);
         for i in 0..10u32 {
             core::ptr::write_volatile((rgn_va + 0xA008 + (i as usize) * 4) as *mut u32, (i + 1) * 10);
@@ -300,7 +302,7 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, 0x6818, 0); // IDTR base
     ok &= e::vcpu_vmwrite(slot, 0x4812, 0xFFFF); // GUEST_IDTR_LIMIT
     // Guest RIP = GPA 0x8000 (identity via guest PT + EPT).
-    ok &= e::vcpu_vmwrite(slot, GUEST_RIP, G_CODE as u64);
+    ok &= e::vcpu_vmwrite(slot, GUEST_RIP, 0x100000); // entry of the VMM-loaded payload
 
     if !ok {
         e::log(FAIL | (3 << 16));
