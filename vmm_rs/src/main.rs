@@ -157,29 +157,31 @@ pub extern "C" fn _start() -> ! {
         let _ = G_PT;
 
         // --- "Kernel" payload loaded by the VMM at GPA 0x100000 (1 MiB), the place
-        // a Linux bzImage would be loaded. The VMM copies a small program image
-        // there and sets GUEST_RIP = 0x100000, so the guest starts executing at the
-        // loaded image entry (not a fixed 0x8000). The program reads VMM-provided
-        // input (count at 0xA000, ints at 0xA008..), sums them, stores at 0x9000,
-        // CPUID-exits. This demonstrates load-a-payload-then-run. ---
+        // a Linux bzImage would be loaded. This is a real mini-kernel image that
+        // sets up its OWN stack (mov rsp,0x200000), calls a function (call/ret),
+        // which computes sum 1..100 = 5050, stores it at 0x9000, then CPUID-exits.
+        // Demonstrates the guest establishing its own runtime environment and using
+        // function calls — the shape a real kernel entry uses. ---
         const KERNEL_ENTRY: u32 = 0x100000;
         let code = [
-            0x8B, 0x0C, 0x25, 0x00, 0xA0, 0x00, 0x00, // mov ecx,[0xA000]  ; count
-            0x31, 0xC0,                               // xor eax,eax
-            0xBE, 0x08, 0xA0, 0x00, 0x00,             // mov esi,0xA008
-            0x03, 0x06,                               // L: add eax,[esi]
-            0x83, 0xC6, 0x04,                         // add esi,4
-            0xFF, 0xC9,                               // dec ecx
-            0x75, 0xF7,                               // jnz L
-            0x89, 0x04, 0x25, 0x00, 0x90, 0x00, 0x00, // mov [0x9000],eax
+            0x48, 0xC7, 0xC4, 0x00, 0x00, 0x20, 0x00, // mov rsp, 0x200000 (own stack)
+            0xE8, 0x0A, 0x00, 0x00, 0x00,             // call compute
+            0x89, 0x04, 0x25, 0x00, 0x90, 0x00, 0x00, // mov [0x9000], eax
             0x0F, 0xA2, 0xF4,                         // cpuid ; hlt
+            0x31, 0xC0,                               // compute: xor eax,eax
+            0xB9, 0x64, 0x00, 0x00, 0x00,             // mov ecx,100
+            0x01, 0xC8,                               // L: add eax,ecx
+            0xFF, 0xC9,                               // dec ecx
+            0x75, 0xFA,                               // jnz L
+            0xC3,                                     // ret
         ];
         for (i, b) in code.iter().enumerate() {
             core::ptr::write_volatile((rgn_va + KERNEL_ENTRY as usize + i) as *mut u8, *b);
         }
-        // VMM-provided input: count=10 at 0xA000, data 10,20,...,100 at 0xA008..
+        // VMM-provided input region: count=10 at 0xA000, data 10,20,...,100 at 0xA008..
         core::ptr::write_volatile((rgn_va + 0xA000) as *mut u32, 10);
         for i in 0..10u32 {
+
             core::ptr::write_volatile((rgn_va + 0xA008 + (i as usize) * 4) as *mut u32, (i + 1) * 10);
         }
     }
