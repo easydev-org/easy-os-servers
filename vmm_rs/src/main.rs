@@ -248,16 +248,17 @@ pub extern "C" fn _start() -> ! {
 
     // Execution controls WITHOUT EPT (nested KVM shadow-pages). HLT exiting +
     // ext-int exiting, 64-bit host & guest.
-    let mut pri = ctl((1 << 31) | (1 << 7) | (1 << 25), pri_msr); // 2nd + HLT + use-IO-bitmaps
+    let mut pri = ctl((1 << 31) | (1 << 7) | (1 << 25), pri_msr); // 2nd + HLT + IO bitmaps
     let sec = ctl((1 << 1) | (1 << 7), sec_msr);        // enable EPT + unrestricted guest (32-bit prot, PG=0)
     let sec = (sec | must_be_set(sec_msr)) & may_be_set(sec_msr);
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
-    let pin = (ctl(1 << 0, pin_msr) | must_be_set(pin_msr)) & may_be_set(pin_msr); // external interrupt
+    let pin = (ctl(1 << 0, pin_msr) | must_be_set(pin_msr)) & may_be_set(pin_msr);
     let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
     let ent = ctl((1 << 9) | (1 << 15), entry_msr); // IA-32e
 
     let mut ok = true;
     ok &= e::vcpu_vmwrite(slot, CTL_PIN, pin as u64);
+    ok &= e::vcpu_vmwrite(slot, 0x482e, 0x400000); // preempt timer
     ok &= e::vcpu_vmwrite(slot, CTL_PRIMARY, pri as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_SECONDARY, sec as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_EXIT, exi as u64);
@@ -388,13 +389,13 @@ pub extern "C" fn _start() -> ! {
     // GPR indices (Intel order used by the get/set syscalls):
     const RAX: u64 = 0; const RCX: u64 = 1; const RDX: u64 = 2; const RBX: u64 = 3;
     let mut n = 0u32;
-    let mut exit_ring = [0u64; 24];
     let mut spin_log = 0u64;
     let mut tsc_base = 0u64;
     let mut rtc_index = 0u8;
+    let mut io_log = 0u32;
+    let mut tick_cnt = 0u32;
     let mut cnt_a = 0u32; let mut cnt_1f = 0u32; let mut cnt_20 = 0u32; let mut cnt_30 = 0u32; let mut cnt_48 = 0u32; let mut cnt_12 = 0u32; let mut cnt_oth = 0u32;
     let mut exit_idx = 0usize;
-    let mut ring = [0u64; 512];
     let mut ridx = 0usize;
     let mut rdi_done = 0u64;
     let mut hlt = false;
@@ -411,6 +412,7 @@ pub extern "C" fn _start() -> ! {
             e::log(0xDEFFu64 | ((ie & 0xffff) << 16));
             break;
         }
+        if n % 500000 == 0 { e::log(0xC900u64 | (((n/1000) as u64 & 0xffff) << 16)); e::log(0xC901u64 | ((reason & 0xffff) << 16)); }
         let rip = e::vcpu_vmread(slot, 0x681e);
         match reason { 10=>{cnt_a+=1;} 31=>{cnt_1f+=1;} 32=>{cnt_20+=1;} 30=>{cnt_30+=1;} 48=>{cnt_48+=1;} 12=>{cnt_12+=1;} _=>{cnt_oth+=1;} }
         match reason {
@@ -620,16 +622,6 @@ pub extern "C" fn _start() -> ! {
                 e::log(0xFA0Cu64 | ((idtb & 0xffff) << 16)); e::log(0xFA0Du64 | (((idtb>>16)&0xffff)<<16)); e::log(0xFA0Eu64 | (((idtb>>32)&0xffff)<<16));
                 e::log(0xFA0Fu64 | ((idtl & 0xffff) << 16));
                 e::log(0xE017u64 | (((ridx as u64) & 0xffff) << 16));
-                // dump last 24 rips (ring[ridx-24..ridx])
-                for k in 0..24usize {
-                    if ridx >= 24 {
-                        let rv = ring[(ridx - 24 + k) % 512];
-                        e::log((0xE100u64 + k as u64) | ((rv & 0xffff) << 16));
-                        e::log((0xE200u64 + k as u64) | (((rv >> 16) & 0xffff) << 16));
-                        e::log((0xE300u64 + k as u64) | (((rv >> 32) & 0xffff) << 16));
-                        e::log((0xE400u64 + k as u64) | (((rv >> 48) & 0xffff) << 16));
-                    }
-                }
                 break;
             }
             48 => {
@@ -649,6 +641,7 @@ pub extern "C" fn _start() -> ! {
                 let port = ((q >> 16) & 0xffff) as u16;
                 let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 1 } else { l } };
                 let rax = e::vcpu_getgpr(slot, 0);
+                if (port == 0x43 || port == 0x40) && !is_in && io_log < 20 { io_log += 1; e::log(0xCA00u64 | (((port as u64) & 0xffff) << 16)); e::log(0xCA02u64 | ((rax & 0xff) << 16)); }
                 if port == 0x70 && !is_in {
                     rtc_index = (rax & 0xff) as u8;
                 } else if port == 0x71 && is_in {
@@ -675,7 +668,6 @@ pub extern "C" fn _start() -> ! {
             }
             37 => {
                 let r = e::vcpu_vmread(slot, 0x681e);
-                ring[ridx % 512] = r;
                 if (r & 0xffffffff) == 0x3f143b9 && rdi_done == 0 {
                     rdi_done = 1;
                     let r8v = e::vcpu_getgpr(slot, 8);
@@ -724,14 +716,13 @@ pub extern "C" fn _start() -> ! {
             }
             52 => {
                 cnt_oth += 1;
-                if spin_log < 200 { spin_log += 1; let rp = e::vcpu_vmread(slot, 0x681e); e::log(0xC500u64 | ((rp & 0xffff) << 16)); e::log(0xC501 | (((rp>>16)&0xffff)<<16)); e::log(0xC502 | (((rp>>32)&0xffff)<<16)); e::log(0xC503 | (((rp>>48)&0xffff)<<16)); }
-                // Preemption timer tick: inject a PIC timer interrupt (vector 0x20) so the
-                // kernel's jiffies/PIT emulation advances. Only inject if the guest has IF=1
-                // and no interrupt shadow so we don't violate VM-entry rules.
+                if cnt_oth <= 5 { let rfl2 = e::vcpu_vmread(slot, 0x6820); e::log(0xCC00u64 | (((rfl2 & 0x200) >> 9) << 16)); }
+                // Periodic tick: inject IRQ0 (vector 0x20 after 8259 remap) if guest IF=1.
                 let rfl = e::vcpu_vmread(slot, 0x6820);
-                let ifset = (rfl & 0x200) != 0;
-                if ifset {
+                if (rfl & 0x200) != 0 {
                     e::vcpu_vmwrite(slot, 0x4016, 0x8000_0020);
+                    tick_cnt += 1;
+                    if tick_cnt <= 3 || tick_cnt % 1000 == 0 { e::log(0xCB00u64 | (((tick_cnt as u64) & 0xffff) << 16)); }
                 }
                 e::vcpu_vmwrite(slot, 0x482e, 0x2000);
             }
