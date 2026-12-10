@@ -156,24 +156,29 @@ pub extern "C" fn _start() -> ! {
         wr(rgn_va + G_PD,   (0u64) | P_PRESENT | P_WRITE | P_HUGE);
         let _ = G_PT;
 
-        // --- Guest code at GPA 0x8000: a real LOOP that exercises control flow.
-        //   xor eax,eax / mov ecx,10 / L: add eax,ecx ; dec ecx ; jnz L
-        //   mov [0x9000], eax ; cpuid ; hlt
-        // Sums 10+9+...+1 = 55 into eax, stores it at GPA 0x9000 (region offset
-        // 0x9000 via EPT), then CPUID exits. Proves the guest runs a branching loop
-        // and the VMM observes its result. ---
+        // --- Guest code at GPA 0x8000: reads VMM-provided input (count at 0xA000,
+        // ints at 0xA008..), sums them in a loop, stores the result at 0x9000, and
+        // CPUID-exits. This proves a VM<->VMM DATA CHANNEL: the guest consumes data
+        // the VMM placed in guest memory (as a real driver/OS would). ---
         let code = [
-            0x31, 0xC0,                                           // xor eax,eax
-            0xB9, 0x0A, 0x00, 0x00, 0x00,                         // mov ecx,10
-            0x01, 0xC8,                                           // L: add eax,ecx
-            0xFF, 0xC9,                                           // dec ecx
-            0x75, 0xFA,                                           // jnz L
-            0x89, 0x04, 0x25, 0x00, 0x90, 0x00, 0x00,             // mov [0x9000],eax
-            0x0F, 0xA2,                                           // cpuid (exit)
-            0xF4,                                                 // hlt
+            0x8B, 0x0C, 0x25, 0x00, 0xA0, 0x00, 0x00, // mov ecx,[0xA000]  ; count
+            0x31, 0xC0,                               // xor eax,eax
+            0xBE, 0x08, 0xA0, 0x00, 0x00,             // mov esi,0xA008
+            0x03, 0x06,                               // L: add eax,[esi]
+            0x83, 0xC6, 0x04,                         // add esi,4
+            0xFF, 0xC9,                               // dec ecx
+            0x75, 0xF7,                               // jnz L
+            0x89, 0x04, 0x25, 0x00, 0x90, 0x00, 0x00, // mov [0x9000],eax
+            0x0F, 0xA2, 0xF4,                         // cpuid ; hlt
         ];
         for (i, b) in code.iter().enumerate() {
             core::ptr::write_volatile((rgn_va + G_CODE + i) as *mut u8, *b);
+        }
+        // VMM-provided input in guest memory: count=10 at 0xA000, then 1..10 at
+        // 0xA008.. (guest sums them -> 55).
+        core::ptr::write_volatile((rgn_va + 0xA000) as *mut u32, 10);
+        for i in 0..10u32 {
+            core::ptr::write_volatile((rgn_va + 0xA008 + (i as usize) * 4) as *mut u32, (i + 1) * 10);
         }
     }
 
