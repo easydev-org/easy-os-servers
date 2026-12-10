@@ -382,6 +382,7 @@ pub extern "C" fn _start() -> ! {
     const RAX: u64 = 0; const RCX: u64 = 1; const RDX: u64 = 2; const RBX: u64 = 3;
     let mut n = 0u32;
     let mut exit_ring = [0u64; 24];
+    let mut spin_log = 0u64;
     let mut exit_idx = 0usize;
     let mut ring = [0u64; 512];
     let mut ridx = 0usize;
@@ -390,7 +391,6 @@ pub extern "C" fn _start() -> ! {
     for _ in 0..300000 {
         let reason = e::vcpu_run(slot);
         n += 1;
-        e::log(0xDE70u64 | (((reason & 0xffff) as u64) << 16)); // raw reason each iter
         if reason == 0xFFFF || reason == u64::MAX {
             e::log(0xDEB0u64 | ((reason & 0xffff) << 16)); // raw return (0xFFFF=VMFAIL)
             e::log(0xDEB2u64 | ((e::vcpu_exitinfo(slot, 0) & 0xffff) << 16)); // instr-err (last_exit_qual)
@@ -402,7 +402,6 @@ pub extern "C" fn _start() -> ! {
             break;
         }
         let rip = e::vcpu_vmread(slot, 0x681e);
-        exit_ring[exit_idx % 24] = rip; exit_idx += 1;
         match reason {
             10 => {
                 // CPUID: leaf=EAX, subleaf=ECX (captured pre-exec). Run cpuid on the
@@ -429,7 +428,11 @@ pub extern "C" fn _start() -> ! {
             }
             31 => {
                 let msr = e::vcpu_getgpr(slot, RCX) as u32;
-                e::log(0xF800u64 | (((msr as u64) & 0xffff) << 16));
+                if msr == 0x1b && spin_log < 3 {
+                    spin_log += 1;
+                    e::log(0xC300u64 | (((spin_log as u64) & 0xffff) << 16));
+                    e::log(0xC301u64 | ((rip & 0xffff) << 16)); e::log(0xC302 | (((rip>>16)&0xffff)<<16)); e::log(0xC303 | (((rip>>32)&0xffff)<<16)); e::log(0xC304 | (((rip>>48)&0xffff)<<16));
+                }
                 let val = e::msr_read(msr);
                 e::vcpu_setgpr(slot, RAX, val & 0xffff_ffff);
                 e::vcpu_setgpr(slot, RDX, (val >> 32) & 0xffff_ffff);
@@ -439,7 +442,6 @@ pub extern "C" fn _start() -> ! {
                 // WRMSR: index=ECX, value=EAX:EDX. EFER -> VMCS guest EFER (keep LMA);
                 // GS/FS/KERNEL_GS base -> VMCS guest fields; others emulated (no host write).
                 let msr = e::vcpu_getgpr(slot, RCX) as u32;
-                e::log(0xF801u64 | (((msr as u64) & 0xffff) << 16));
                 let val = (e::vcpu_getgpr(slot, RAX) & 0xffff_ffff)
                         | ((e::vcpu_getgpr(slot, RDX) & 0xffff_ffff) << 32);
                 match msr {
@@ -651,7 +653,6 @@ pub extern "C" fn _start() -> ! {
             49 => {
                 let gpa = e::vcpu_vmread(slot, 0x2400);
                 let rip = e::vcpu_vmread(slot, 0x681e);
-        exit_ring[exit_idx % 24] = rip; exit_idx += 1;
                 let cr3 = e::vcpu_vmread(slot, 0x6802);
                 let gla = e::vcpu_vmread(slot, 0x640a);
                 e::log(0xE040u64 | ((gpa & 0xffff) << 16)); e::log(0xE041 | (((gpa>>16)&0xffff)<<16)); e::log(0xE042 | (((gpa>>32)&0xffff)<<16));
@@ -685,8 +686,28 @@ pub extern "C" fn _start() -> ! {
         }
     }
     let _ = hlt;
+    e::log(0xC100u64 | (((exit_idx as u64) & 0xffff) << 16));
+    for k in 0..24usize {
+        if exit_idx >= 24 {
+            let rv = exit_ring[(exit_idx - 24 + k) % 24];
+            e::log((0xC110u64 + k as u64) | ((rv & 0xffff) << 16));
+            e::log((0xC120u64 + k as u64) | (((rv >> 16) & 0xffff) << 16));
+            e::log((0xC130u64 + k as u64) | (((rv >> 32) & 0xffff) << 16));
+            e::log((0xC140u64 + k as u64) | (((rv >> 48) & 0xffff) << 16));
+        }
+    }
+
     let _ = hlt;
-    let _ = hlt;
+    e::log(0xC200u64 | (((exit_idx as u64) & 0xffff) << 16));
+    for k in 0..16usize {
+        if exit_idx >= 16 {
+            let rv = exit_ring[(exit_idx - 16 + k) % 24];
+            e::log((0xC210u64 + k as u64) | ((rv & 0xffff) << 16));
+            e::log((0xC220u64 + k as u64) | (((rv >> 16) & 0xffff) << 16));
+            e::log((0xC230u64 + k as u64) | (((rv >> 32) & 0xffff) << 16));
+            e::log((0xC240u64 + k as u64) | (((rv >> 48) & 0xffff) << 16));
+        }
+    }
     e::log(0xE020u64 | (((ridx as u64) & 0xffff) << 16));
     for k in 0..32usize {
         if ridx >= 32 {
