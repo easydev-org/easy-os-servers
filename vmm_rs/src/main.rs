@@ -135,11 +135,11 @@ pub extern "C" fn _start() -> ! {
         // so the PD needs 8 entries -> 8 PTs to span 16 MiB. PTs are 8 consecutive
         // pages at EPT_PT.. (the guest is 32-bit PG=0 here, so guest page tables
         // aren't used and this region space is free). ---
-        const REGION_PAGES: usize = 4096; // 16 MiB
+        const REGION_PAGES: usize = 16384; // 64 MiB guest RAM
         wr(rgn_va + EPT_PML4, (rgn_pa + EPT_PDPT as u64) | EPT_R | EPT_W | EPT_X);
         wr(rgn_va + EPT_PDPT, (rgn_pa + EPT_PD as u64) | EPT_R | EPT_W | EPT_X);
         let pt_base_off = EPT_PT; // 0x3000
-        for pdi in 0..8usize {
+        for pdi in 0..32usize {
             let pt_off = pt_base_off + pdi * 0x1000;
             wr(rgn_va + EPT_PD + pdi * 8, (rgn_pa + pt_off as u64) | EPT_R | EPT_W | EPT_X);
         }
@@ -171,7 +171,7 @@ pub extern "C" fn _start() -> ! {
         // Demonstrates the guest establishing its own runtime environment and using
         // function calls — the shape a real kernel entry uses. ---
         const KERNEL_ENTRY: u32 = 0x100000;
-        let code = [0xC7,0x05,0x00,0x00,0xF0,0x00,0xEF,0xBE,0xAD,0xDE,0x66,0xBA,0xF8,0x03,0xB0,0x48,0xEE,0xB0,0x0A,0xEE,0xF4];
+        let code = [0xC7,0x05,0x00,0x00,0xC0,0x03,0x78,0x56,0x34,0x12,0x66,0xBA,0xF8,0x03,0xB0,0x36,0xEE,0xF4];
         for (i, b) in code.iter().enumerate() {
             core::ptr::write_volatile((rgn_va + KERNEL_ENTRY as usize + i) as *mut u8, *b);
         }
@@ -317,7 +317,7 @@ pub extern "C" fn _start() -> ! {
             let reason = e::vcpu_run(slot);
             if reason == u64::MAX || reason == 12 { break; }
         }
-        let v = unsafe { core::ptr::read_volatile((rgn_va + 0xF00000) as *const u32) };
+        let v = unsafe { core::ptr::read_volatile((rgn_va + 0x3C00000) as *const u32) };
         e::log(0xDE80 | ((v as u64 & 0xffff) << 16));
         e::log(0xDE81 | (((v as u64 >> 16) & 0xffff) << 16));
         e::log(ENTERED);
