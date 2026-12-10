@@ -24,8 +24,8 @@ const CLIENT_EP: u64 = 100;
 const FB_SLOT: usize = 1;
 // Notification (SEND) to signal the GPU/display driver that a new frame is ready.
 const FB_NOTIF_SLOT: usize = 2;
-const FB_W: i32 = 64;
-const FB_H: i32 = 64;
+const FB_W: i32 = 512;
+const FB_H: i32 = 512;
 
 const UP: u64 = 0xA000;
 const COMMITTED: u64 = 0xA001;

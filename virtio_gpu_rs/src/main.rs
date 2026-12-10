@@ -32,8 +32,8 @@ const FB_SLOT: usize = 3;
 // driver blocks here and presents on wake — event-driven, like an OS page-flip.
 const FB_NOTIF_SLOT: usize = 4;
 
-const W: u32 = 64;
-const H: u32 = 64;
+const W: u32 = 512;
+const H: u32 = 512;
 
 // virtio-mmio register offsets (legacy)
 const R_MAGIC: usize = 0x000;
@@ -272,8 +272,13 @@ pub extern "C" fn _start() -> ! {
     let host_h = unsafe { core::ptr::read_volatile((gpu.resp_v + 24 + 12) as *const u32) };
     e::log(OK | ((host_w as u64) << 32) | (host_h as u64));
 
-    let gx = if host_w == 0 { W } else { host_w };
-    let gy = if host_h == 0 { H } else { host_h };
+    // The resource/scanout size MUST match the backing region we attach (W x H);
+    // the host scanout (host_w/host_h) may be larger, but we only drive our own
+    // W x H resource. (Using host size here with a smaller backing is a size
+    // mismatch the device cannot read, which shows garbage / BIOS.)
+    let _ = (host_w, host_h);
+    let gx = W;
+    let gy = H;
 
     // 2) RESOURCE_CREATE_2D: {type,len,flags,res_id,format,width,height}
     gpu.put_cmd(0, CMD_RESOURCE_CREATE_2D);   // hdr.type
