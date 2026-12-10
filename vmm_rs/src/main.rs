@@ -157,6 +157,29 @@ pub extern "C" fn _start() -> ! {
             let pt_off = pt_base_off + pdi * 0x1000;
             wr(rgn_va + pt_off + pti * 8, hpa | EPT_R | EPT_W | EPT_X);
         }
+        // Map the LAPIC MMIO page 0xFEE00000 (gpa) to a scratch page so the kernel's
+        // early APIC base read/write doesn't EPT-fault (no real LAPIC in our guest).
+        {
+            // GPA 0xFEE00000 -> PML4 idx 0, PDPT idx (0xFEE00000>>30)&0x1ff, PD/PT.
+            let g = 0xFEE00000u64;
+            let pm_i = 0usize; // 0
+            let pdpt_i = ((g >> 30) & 0x1ff) as usize;
+            let pd_i = ((g >> 21) & 0x1ff) as usize;
+            let pt_i = ((g >> 12) & 0x1ff) as usize;
+            // Carve private tables at fixed free pages in the top area.
+            const L_PDPT: usize = 0x0FE00000;
+            const L_PD: usize = 0x0FE01000;
+            const L_PT: usize = 0x0FE02000;
+            const L_SCRATCH: usize = 0x0FE03000;
+            // EPT_PML4[0] already points to EPT_PDPT; add pdpt entry.
+            wr(rgn_va + EPT_PDPT + pdpt_i*8, (rgn_pa + L_PD as u64) | EPT_R | EPT_W | EPT_X);
+            wr(rgn_va + L_PD + pd_i*8, (rgn_pa + L_PT as u64) | EPT_R | EPT_W | EPT_X);
+            // Map the whole LAPIC 2MiB window's used pages to the same scratch page.
+            for k in 0..512usize {
+                wr(rgn_va + L_PT + k*8, (rgn_pa + L_SCRATCH as u64) | EPT_R | EPT_W | EPT_X);
+            }
+            let _ = pm_i;
+        }
         // Guest page tables live in the same region and are addressed by GPA =
         // region offset (they are within [0, 256KiB), covered by the EPT above).
 
@@ -644,6 +667,18 @@ pub extern "C" fn _start() -> ! {
                 e::log(0xE053u64 | ((gp0 & 0xffff) << 16)); e::log(0xE054 | (((gp0>>16)&0xffff)<<16));
                 e::log(0xE055u64 | ((gp511 & 0xffff) << 16)); e::log(0xE056 | (((gp511>>16)&0xffff)<<16));
                 e::log(0xDE98u64 | (49u64 << 16));
+                break;
+            }
+            48 => {
+                let gpa = e::vcpu_vmread(slot, 0x2400);
+                let gla = e::vcpu_vmread(slot, 0x640a);
+                let erip = e::vcpu_vmread(slot, 0x681e);
+                let q = e::vcpu_vmread(slot, 0x6400);
+                e::log(0xA000u64 | ((gpa & 0xffff) << 16)); e::log(0xA001 | (((gpa>>16)&0xffff)<<16)); e::log(0xA002 | (((gpa>>32)&0xffff)<<16));
+                e::log(0xA003u64 | ((gla & 0xffff) << 16)); e::log(0xA004 | (((gla>>16)&0xffff)<<16)); e::log(0xA005 | (((gla>>32)&0xffff)<<16));
+                e::log(0xA006u64 | ((erip & 0xffff) << 16)); e::log(0xA007 | (((erip>>16)&0xffff)<<16)); e::log(0xA008 | (((erip>>32)&0xffff)<<16));
+                e::log(0xA009u64 | ((q & 0xffff) << 16));
+                e::log(0xDE98u64 | (48u64 << 16));
                 break;
             }
             _ => { e::log(0xDE98u64 | (((reason & 0xffff) as u64) << 16)); break; }
