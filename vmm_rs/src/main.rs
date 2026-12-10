@@ -317,13 +317,16 @@ pub extern "C" fn _start() -> ! {
     for _ in 0..20000 {
         let reason = e::vcpu_run(slot);
         n += 1;
+        let grip = e::vcpu_vmread(slot, 0x681e);
+        e::log(0xDE60u64 | (((reason & 0xffff) & 0xff) << 16));
+        e::log(0xDE61u64 | ((grip & 0xffff) << 16));
+        e::log(0xDE62u64 | (((grip >> 16) & 0xffff) << 16));
         if reason == u64::MAX { break; }
         if reason == 12 { break; } // HLT
         // Advance RIP past the faulting instruction for non-HLT exits so we progress.
         if reason == 30 || reason == 10 {
             let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 1 } else { l } };
-            let rip = e::vcpu_vmread(slot, 0x681e);
-            e::vcpu_vmwrite(slot, 0x681e, rip + ilen);
+            e::vcpu_vmwrite(slot, 0x681e, grip + ilen);
         }
     }
     e::log(0xDE90u64 | (((n as u64) & 0xffff) << 16)); // number of exits handled
