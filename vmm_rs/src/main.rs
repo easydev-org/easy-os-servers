@@ -505,6 +505,8 @@ pub extern "C" fn _start() -> ! {
                 e::log(0xDEB7u64 | ((rip64 & 0xffff) << 16)); e::log(0xDEB8 | (((rip64>>16)&0xffff)<<16)); e::log(0xDEB9 | (((rip64>>32)&0xffff)<<16)); e::log(0xDEBA | (((rip64>>48)&0xffff)<<16));
                 e::log(0xDE93u64 | ((erip & 0xffff) << 16));
                 e::log(0xDE94u64 | (((erip >> 16) & 0xffff) << 16));
+                e::log(0xDE95u64 | (((erip>>32) & 0xffff) << 16));
+                e::log(0xDE96u64 | (((erip>>48) & 0xffff) << 16));
                 e::log(0xDE9Du64 | ((errc & 0xffff) << 16));   // PF error code
                 e::log(0xDE9Au64 | ((gla & 0xffff) << 16));
                 e::log(0xDE9Bu64 | (((gla >> 16) & 0xffff) << 16));
