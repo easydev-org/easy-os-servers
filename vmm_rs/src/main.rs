@@ -223,6 +223,13 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, 0x080c, 0);             // LDTR_SEL = 0
     // GUEST_IA32_DEBUGCTL = 0.
     ok &= e::vcpu_vmwrite(slot, 0x2802, 0);
+    // Guest SYSENTER state — KVM's vmx_vcpu_reset always sets these; leaving them
+    // as VMCS defaults is fine but be explicit. SYSENTER_CS=0, EIP=0, ESP=0.
+    ok &= e::vcpu_vmwrite(slot, 0x482a, 0); // GUEST_SYSENTER_CS
+    ok &= e::vcpu_vmwrite(slot, 0x6826, 0); // GUEST_SYSENTER_EIP
+    ok &= e::vcpu_vmwrite(slot, 0x6824, 0); // GUEST_SYSENTER_ESP
+    ok &= e::vcpu_vmwrite(slot, 0x6822, 0); // GUEST_PENDING_DBG_EXCEPTIONS
+    ok &= e::vcpu_vmwrite(slot, 0x4828, 0); // GUEST_SMBASE
     // CR0: PE=1, PG=1 (long mode). Apply the SDM fixed bits correctly:
     //   cr0 = (desired | FIXED0) & FIXED1
     // where FIXED0 = bits that must be 1, FIXED1 = bits allowed to be 1 (all others
