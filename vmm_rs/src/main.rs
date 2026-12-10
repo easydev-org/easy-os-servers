@@ -182,7 +182,13 @@ pub extern "C" fn _start() -> ! {
         // aligned). ---
         wr(rgn_va + G_PML4, (G_PDPT as u64) | P_PRESENT | P_WRITE);
         wr(rgn_va + G_PDPT, (G_PD as u64) | P_PRESENT | P_WRITE);
-        wr(rgn_va + G_PD,   (0u64) | P_PRESENT | P_WRITE | P_HUGE);
+        // Identity-map the low 1 GiB with 2 MiB huge pages (512 PD entries) so the
+        // direct-boot startup_64 and its early data/stack are all accessible before it
+        // installs its own page tables.
+        for i in 0..512usize {
+            let pa = (i as u64) * 0x20_0000;
+            wr(rgn_va + G_PD + i * 8, pa | P_PRESENT | P_WRITE | P_HUGE);
+        }
         let _ = G_PT;
 
         // --- "Kernel" payload loaded by the VMM at GPA 0x100000 (1 MiB), the place
@@ -227,7 +233,7 @@ pub extern "C" fn _start() -> ! {
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
     let pin = (ctl(1 << 0, pin_msr) | must_be_set(pin_msr)) & may_be_set(pin_msr);
     let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
-    let ent = ctl(1 << 15, entry_msr);                  // load IA-32_EFER on entry (guest does its own 32->64 transition)
+    let ent = ctl(1 << 15, entry_msr);                  // load IA-32_EFER
 
     let mut ok = true;
     ok &= e::vcpu_vmwrite(slot, CTL_PIN, pin as u64);
@@ -298,7 +304,7 @@ pub extern "C" fn _start() -> ! {
     // CR0 = PE(bit0) | NE(bit5) | PG(bit31). NE is REQUIRED by VMX (guest CR0.NE
     // must be 1) — omitting it is "invalid guest state" -> reason 33. The inner
     // working KVM reports CR0=0x80000021 (note bit5). 0x21 low bits = PE|NE.
-    let cr0v = 0x0000_0021u64; // PE|NE, PG=0 (32-bit protected, unrestricted guest)
+    let cr0v = 0x0000_0021u64; // PE|NE, PG=0 (32-bit protected)
     ok &= e::vcpu_vmwrite(slot, GUEST_CR0, cr0v);
     ok &= e::vcpu_vmwrite(slot, CTL_CR0_MASK, 0);
     ok &= e::vcpu_vmwrite(slot, CTL_CR0_SHADOW, 0);
@@ -306,7 +312,7 @@ pub extern "C" fn _start() -> ! {
     // itself in VMX operation, and nested_guest_cr4_valid requires
     // VMXON_CR4_ALWAYSON = X86_CR4_VMXE (bit13) to be SET. Omitting VMXE is exactly
     // what caused reason 33 (kvm_nested_vmenter_failed: !nested_guest_cr4_valid).
-    let cr4v = 1u64 << 13; // VMXE (nested KVM requires it always set for L2)
+    let cr4v = 1u64 << 13; // VMXE only
     ok &= e::vcpu_vmwrite(slot, GUEST_CR4, cr4v);
     // Nested KVM requires L2's CR4.VMXE (bit13) to be permanently set
     // (nested_guest_cr4_valid). Linux's own CR4 writes (e.g. `and 0x1060; mov cr4`)
@@ -346,7 +352,7 @@ pub extern "C" fn _start() -> ! {
     }
     e::log(0xDE20); // all mechanism writes done from ring 3
     // Linux boot protocol: ESI must point at boot_params (zero page) at entry.
-    e::vcpu_setesi(slot, 0x90000);
+    e::vcpu_setesi(slot, 0x90000); // rsi = boot_params (Linux boot protocol)
 
     // ---- Exit-dispatch loop: ALL policy lives here (NOVA-style). The kernel only
     // entered the guest, captured GPRs + exit reason + qual, and returned. We read
@@ -360,6 +366,8 @@ pub extern "C" fn _start() -> ! {
         n += 1;
         e::log(0xDE70u64 | (((reason & 0xffff) as u64) << 16)); // raw reason each iter
         if reason == 0xFFFF || reason == u64::MAX {
+            e::log(0xDEB0u64 | ((reason & 0xffff) << 16)); // raw return (0xFFFF=VMFAIL)
+            e::log(0xDEB2u64 | ((e::vcpu_exitinfo(slot, 0) & 0xffff) << 16)); // instr-err (last_exit_qual)
             // VM-entry failed: report the VM-instruction-error (in exit_qual).
             // VM-entry failed. exitinfo(0) holds the VM-instruction-error stashed by
             // the trampoline (mechanism). Report it.
