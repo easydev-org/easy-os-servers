@@ -428,7 +428,7 @@ pub extern "C" fn _start() -> ! {
                     inout("eax") leaf => a, inout("ecx") sub => c, ebx = out(reg) b, out("edx") d); }
                 // Hide the KVM hypervisor: clear CPUID.1:ECX bit31 (hypervisor present) so
                 // Linux does not try kvmclock (which needs host MSRs our guest can't read).
-                if leaf == 1 { c &= !(1u32 << 31); }
+                if leaf == 1 { c &= !(1u32 << 31); c &= !(1u32 << 21); } // hide hypervisor + x2APIC
                 // Clear INVPCID (CPUID.7:0 EBX bit10): nested VMX here does not permit the
                 // INVPCID instruction -> #UD in native_flush_tlb_global. Linux then uses
                 // the legacy CR4.PGE TLB-flush path.
