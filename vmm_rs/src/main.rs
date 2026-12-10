@@ -162,7 +162,7 @@ pub extern "C" fn _start() -> ! {
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
     let pin = (ctl(1 << 0, pin_msr) | must_be_set(pin_msr)) & may_be_set(pin_msr);
     let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
-    let ent = ctl(1 << 9, entry_msr);                   // IA-32e guest (64-bit)
+    let ent = ctl((1 << 9) | (1 << 15), entry_msr);   // IA-32e guest + LOAD_IA32_EFER
 
     let mut ok = true;
     ok &= e::vcpu_vmwrite(slot, CTL_PIN, pin as u64);
@@ -202,17 +202,21 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, 0x6814, rgn_pa + 0xA000); // GUEST_TR_BASE (valid TSS in region)
     ok &= e::vcpu_vmwrite(slot, GUEST_CS_BASE, 0);
     ok &= e::vcpu_vmwrite(slot, GUEST_DS_BASE, 0);
-    // CR0: PE=1, PG=1 (long mode), honor fixed bits.
+    // CR0: PE=1, PG=1 (long mode). Apply the SDM fixed bits correctly:
+    //   cr0 = (desired | FIXED0) & FIXED1
+    // where FIXED0 = bits that must be 1, FIXED1 = bits allowed to be 1 (all others
+    // must be 0). NOTE: ANDing with FIXED1 (not "FIXED1 | ~0") is what clears
+    // reserved bits that must be 0 — getting this wrong yields invalid guest state.
     let cr0_fixed0 = e::vcpu_capmsr(slot, 0x486) & 0xffff_ffff;
     let cr0_fixed1 = e::vcpu_capmsr(slot, 0x487) & 0xffff_ffff;
-    let cr0v = (cr0_fixed0 | (1 << 0) | (1 << 31)) & (cr0_fixed1 | 0xffff_ffff);
+    let cr0v = ((1u64 << 0) | (1u64 << 31) | cr0_fixed0) & cr0_fixed1;
     ok &= e::vcpu_vmwrite(slot, GUEST_CR0, cr0v);
     ok &= e::vcpu_vmwrite(slot, CTL_CR0_MASK, 0);
     ok &= e::vcpu_vmwrite(slot, CTL_CR0_SHADOW, 0);
-    // CR4: PAE=1 (long mode), VMXE=0.
+    // CR4: PAE=1 (long mode), VMXE=0. cr4 = (desired | FIXED0) & FIXED1.
     let cr4_fixed0 = e::vcpu_capmsr(slot, 0x488) & 0xffff_ffff;
     let cr4_fixed1 = e::vcpu_capmsr(slot, 0x489) & 0xffff_ffff;
-    let cr4v = (cr4_fixed0 | (1 << 5)) & (cr4_fixed1 | 0xffff_ffff) & !(1 << 13);
+    let cr4v = (((1u64 << 5) | cr4_fixed0) & cr4_fixed1) & !(1u64 << 13);
     ok &= e::vcpu_vmwrite(slot, GUEST_CR4, cr4v);
     ok &= e::vcpu_vmwrite(slot, CTL_CR4_MASK, 0);
     // Guest CR3 = guest PML4 GPA (0x4000); EPT translates it to rgn_pa+0x4000.
@@ -238,7 +242,7 @@ pub extern "C" fn _start() -> ! {
     }
     e::log(0xDE20); // all mechanism writes done from ring 3
 
-    let do_run = false; // VM-entry guest-state validation (reason 33) is WIP
+    let do_run = false; // nested-KVM reason 33: needs host-side A/B harness (see notes)
     if do_run {
         let reason = e::vcpu_run(slot);
         if reason == u64::MAX {
