@@ -243,7 +243,7 @@ pub extern "C" fn _start() -> ! {
     // Dump computed controls (lower 32 bits each) vs the TRUE_* low/high, to see
     // if any bit is outside the nested-allowed set.
 
-    let do_run = false; // reason 33: easyos is L3 (qemu guest VMLAUNCH); harness only proves L2/guest valid
+    let do_run = false; // reason 33 real-exit confirmed; VMCS-currentness across cores suspected
     if do_run {
         let reason = e::vcpu_run(slot);
         if reason == u64::MAX {
@@ -252,6 +252,8 @@ pub extern "C" fn _start() -> ! {
         } else {
             e::log(ENTERED);
             e::log(0xDE02 | ((reason & 0xffff) << 16));
+            // Instruction-error field captured in last_exit_qual by the trampoline.
+            e::log(0xDE03 | ((e::vcpu_exitinfo(slot, 0) & 0xffff) << 16));
             if reason == EXIT_HLT { e::log(0xDE0C); }
         }
     }
