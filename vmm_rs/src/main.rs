@@ -461,6 +461,16 @@ pub extern "C" fn _start() -> ! {
                 e::log(0xDE92u64 | (((info & 0xff) as u64) << 16));
                 e::log(0xDE93u64 | ((exc_rip & 0xffff) << 16));
                 e::log(0xDE94u64 | (((exc_rip >> 16) & 0xffff) << 16));
+                let gla = e::vcpu_vmread(slot, 0x640a);
+                let eq = e::vcpu_vmread(slot, 0x6400); // exit qualification (PF error bits)
+                e::log(0xDE9Du64 | ((eq & 0xffff) << 16));
+                let cr3 = e::vcpu_vmread(slot, 0x6802);
+                e::log(0xDE9Eu64 | ((cr3 & 0xffff) << 16));
+                let gcr0 = e::vcpu_vmread(slot, 0x6800);
+                e::log(0xDE9Fu64 | (((gcr0>>31)&1) << 16)); // PG bit
+                e::log(0xDE9Au64 | ((gla & 0xffff) << 16));
+                e::log(0xDE9Bu64 | (((gla >> 16) & 0xffff) << 16));
+                e::log(0xDE9Cu64 | (((gla >> 32) & 0xffff) << 16));
                 break;
             }
             48 => {
