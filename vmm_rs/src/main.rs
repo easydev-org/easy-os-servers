@@ -153,6 +153,21 @@ pub extern "C" fn _start() -> ! {
             let pt_off = pt_base_off + pdi * 0x1000;
             wr(rgn_va + pt_off + pti * 8, hpa | EPT_R | EPT_W | EPT_X);
         }
+        // PROBE: alias guest-physical 0x80000000..+2MiB to our EPT PT page as scratch,
+        // so an early-kernel store to ~2GB doesn't EPT-fault (diagnostic).
+        {
+            let scratch_gpa = 0x8000_0000u64; // 2 GiB
+            let pml4i = ((scratch_gpa >> 39) & 0x1ff) as usize; // 0
+            let pdpti = ((scratch_gpa >> 30) & 0x1ff) as usize; // 2
+            // Reuse EPT_PD entry 2 (currently 0) -> point to an extra PT we carve at EPT_PT+0x10000
+            let extra_pt = 0x7F20000usize; // a free page in top area
+            wr(rgn_va + EPT_PD + pdpti * 8, (rgn_pa + extra_pt as u64) | EPT_R | EPT_W | EPT_X);
+            let _ = pml4i;
+            for i in 0..512usize {
+                let hpa = rgn_pa + EPT_PML4 as u64; // alias to EPT page (writable scratch)
+                wr(rgn_va + extra_pt + i*8, hpa | EPT_R | EPT_W | EPT_X);
+            }
+        }
         // Guest page tables live in the same region and are addressed by GPA =
         // region offset (they are within [0, 256KiB), covered by the EPT above).
 
@@ -358,6 +373,8 @@ pub extern "C" fn _start() -> ! {
                 // host in ring 3, write EAX/EBX/ECX/EDX back, advance RIP by 2.
                 let leaf = e::vcpu_getgpr(slot, RAX) as u32;
                 let sub  = e::vcpu_getgpr(slot, RCX) as u32;
+                e::log(0xDE40u64 | ((leaf as u64 & 0xffff) << 16));
+                e::log(0xDE41u64 | ((((leaf as u64) >> 16) & 0xffff) << 16));
                 let (a,b,c,d): (u32,u32,u32,u32);
                 unsafe { core::arch::asm!("push rbx","cpuid","mov {ebx:e},ebx","pop rbx",
                     inout("eax") leaf => a, inout("ecx") sub => c, ebx = out(reg) b, out("edx") d); }
@@ -406,7 +423,7 @@ pub extern "C" fn _start() -> ! {
                 let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 3 } else { l } };
                 e::vcpu_vmwrite(slot, 0x681e, rip + ilen);
             }
-            12 => { // HLT
+            12 => { // HLT: guest idle or halted. Record and stop resuming.
                 e::log(0xDE90u64 | (((n as u64) & 0xffff) << 16));
                 hlt = true;
                 break;
