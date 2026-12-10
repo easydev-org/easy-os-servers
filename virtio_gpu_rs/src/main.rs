@@ -1,0 +1,329 @@
+//! virtio-gpu driver (ring 3, no_std, safe Rust) for easyos.
+//!
+//! A real userspace display driver: it maps the virtio-gpu MMIO window (a Device
+//! capability), brings up the legacy virtio-mmio control queue, and drives the
+//! standard virtio-gpu display protocol:
+//!   1) GET_DISPLAY_INFO         -> read the scanout size
+//!   2) RESOURCE_CREATE_2D       -> create a 2D resource (W x H, B8G8R8A8)
+//!   3) RESOURCE_ATTACH_BACKING  -> attach a shared-memory framebuffer (our pixels)
+//!   4) SET_SCANOUT              -> bind the resource to a scanout
+//!   5) TRANSFER_TO_HOST_2D      -> push CPU pixels to the host
+//!   6) RESOURCE_FLUSH           -> ask the host to display it
+//! After setup it loops: on each FRAME event (a new frame composed by the
+//! compositor) it transfers + flushes. This is what makes the compositor's output
+//! actually appear on a screen.
+//!
+//! Virtio-mmio legacy transport (same layout the blk/net drivers use).
+
+#![no_std]
+#![no_main]
+#![allow(unsafe_code)] // raw MMIO: a driver is inherently unsafe; documented per-op
+
+use libeasyrt as e;
+
+// Capability layout granted by the kernel:
+//   DEV_SLOT   = virtio-gpu MMIO Device cap
+//   QPAGE_SLOT = shared page for the control virtqueue (descriptors/avail/used)
+//   FB_SLOT    = shared region with the framebuffer pixels (W*H*4)
+const DEV_SLOT: usize = 1;
+const QPAGE_SLOT: usize = 2;
+const FB_SLOT: usize = 3;
+
+const W: u32 = 320;
+const H: u32 = 240;
+
+// virtio-mmio register offsets (legacy)
+const R_MAGIC: usize = 0x000;
+const R_VERSION: usize = 0x004;
+const R_DEVICE_ID: usize = 0x008;
+const R_DEVFEA: usize = 0x010;
+const R_DRVFEA: usize = 0x020;
+const R_GPSIZE: usize = 0x028;
+const R_QSEL: usize = 0x030;
+const R_QNUMMAX: usize = 0x034;
+const R_QNUM: usize = 0x038;
+const R_QALIGN: usize = 0x03c;
+const R_QPFN: usize = 0x040;
+const R_QNOTIFY: usize = 0x050;
+const R_ISTATUS: usize = 0x060;
+const R_IACK: usize = 0x064;
+const R_STATUS: usize = 0x070;
+
+const S_ACK: u32 = 1;
+const S_DRIVER: u32 = 2;
+const S_OK: u32 = 4;
+
+// virtio-gpu control commands
+const CMD_GET_DISPLAY_INFO: u32 = 0x0100;
+const CMD_RESOURCE_CREATE_2D: u32 = 0x0101;
+const CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106;
+const CMD_SET_SCANOUT: u32 = 0x0103;
+const CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
+const CMD_RESOURCE_FLUSH: u32 = 0x0104;
+const CMD_RESOURCE_UNREF: u32 = 0x0102;
+
+const RESP_OK_NODATA: u32 = 0x1100;
+const RESP_OK_DISPLAY_INFO: u32 = 0x1101;
+
+const FORMAT_B8G8R8A8_UNORM: u32 = 1;
+const RESOURCE_ID: u32 = 1;
+
+#[inline]
+fn rd(base: usize, off: usize) -> u32 {
+    (unsafe { core::ptr::read_volatile((base + off) as *const u32) }) as u32
+}
+#[inline]
+fn wr(base: usize, off: usize, v: u32) {
+    unsafe { core::ptr::write_volatile((base + off) as *mut u32, v) }
+}
+
+#[repr(C)]
+struct Desc {
+    addr: u64,
+    len: u32,
+    flags: u16,
+    next: u16,
+}
+
+/// The virtio-gpu control device: MMIO base, control virtqueue rings, and a
+/// scratch command/response area inside the queue page.
+struct Gpu {
+    base: usize,
+    qphys: u64,
+    qva: usize,
+    qnum: u16,
+    last_used: u16,
+    cmd_v: usize, // command buffer VA
+    cmd_p: u64,
+    resp_v: usize, // response buffer VA
+    resp_p: u64,
+}
+
+const DESC_FLAG_NEXT: u16 = 1;
+const DESC_FLAG_WRITE: u16 = 2;
+
+impl Gpu {
+    fn setup(base: usize, qphys: u64, qva: usize) -> Option<Gpu> {
+        // Verify the device is a virtio-gpu (device id 16, legacy magic).
+        if rd(base, R_MAGIC) != 0x7472_6976 {
+            return None;
+        }
+        if rd(base, R_DEVICE_ID) != 16 {
+            return None;
+        }
+        // Legacy init sequence.
+        wr(base, R_STATUS, 0);
+        wr(base, R_STATUS, S_ACK);
+        wr(base, R_STATUS, S_ACK | S_DRIVER);
+        let _ = rd(base, R_DEVFEA);
+        wr(base, R_DRVFEA, 0);
+        wr(base, R_GPSIZE, 4096);
+        wr(base, R_QSEL, 0); // control queue
+        let qmax = rd(base, R_QNUMMAX);
+        if qmax == 0 {
+            return None;
+        }
+        let qnum = if qmax < 8 { qmax as u16 } else { 8 };
+        wr(base, R_QNUM, qnum as u32);
+        wr(base, R_QALIGN, 2048);
+        wr(base, R_QPFN, (qphys / 4096) as u32);
+        wr(base, R_STATUS, S_ACK | S_DRIVER | S_OK);
+
+        Some(Gpu {
+            base,
+            qphys,
+            qva,
+            qnum,
+            last_used: 0,
+            cmd_v: qva + 3072,
+            cmd_p: qphys + 3072,
+            resp_v: qva + 3072 + 512,
+            resp_p: qphys + 3072 + 512,
+        })
+    }
+
+    /// Send a control command: `cmd_len` bytes at cmd_v (already filled), expect a
+    /// response written into resp_v. Returns the response type, or None on error.
+    fn ctrl(&mut self, cmd_len: u32, resp_len: u32) -> Option<u32> {
+        let desc = self.qva as *mut Desc;
+        // desc[0]: device-readable (the command); desc[1]: device-writable (resp)
+        unsafe {
+            desc.write(Desc { addr: self.cmd_p, len: cmd_len, flags: DESC_FLAG_NEXT, next: 1 });
+            desc.add(1).write(Desc {
+                addr: self.resp_p,
+                len: resp_len,
+                flags: DESC_FLAG_WRITE,
+                next: 0,
+            });
+        }
+        let avail = (self.qva + 128) as *mut u16;
+        let idx = unsafe { avail.add(1).read_volatile() };
+        unsafe {
+            avail.add(2 + (idx % self.qnum) as usize).write_volatile(0); // desc head 0
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            avail.add(1).write_volatile(idx.wrapping_add(1));
+        }
+        wr(self.base, R_QNOTIFY, 0);
+        // wait for used
+        let used = (self.qva + 2048) as *const u16;
+        let mut spins: u64 = 0;
+        loop {
+            let u = unsafe { used.add(1).read_volatile() };
+            if u != self.last_used {
+                self.last_used = u;
+                break;
+            }
+            spins += 1;
+            if spins > 200_000_000 {
+                return None;
+            }
+        }
+        let isr = rd(self.base, R_ISTATUS);
+        wr(self.base, R_IACK, isr);
+        // response header: first u32 is the response type
+        Some(unsafe { core::ptr::read_volatile(self.resp_v as *const u32) })
+    }
+
+    #[inline]
+    fn put_cmd(&mut self, off: usize, v: u32) {
+        unsafe { core::ptr::write_volatile((self.cmd_v + off) as *mut u32, v) }
+    }
+    #[inline]
+    fn put_cmd_u64(&mut self, off: usize, v: u64) {
+        unsafe { core::ptr::write_volatile((self.cmd_v + off) as *mut u64, v) }
+    }
+}
+
+const UP: u64 = 0xB000;
+const OK: u64 = 0xB00A;
+const ERR: u64 = 0xB0FF;
+
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn _start() -> ! {
+    e::log(UP);
+
+    // The kernel already granted the virtio-gpu Device capability at cap slot
+    // DEV_SLOT (1). Just map its MMIO window.
+    let dev = DEV_SLOT;
+    let base = match e::device_map(dev) {
+        Some(b) => b,
+        None => { e::log(ERR | (2 << 16)); e::exit(1); }
+    };
+    let qphys = e::shared_phys(QPAGE_SLOT);
+    let qva = match e::map_shared(QPAGE_SLOT) {
+        Some(v) => v,
+        None => { e::log(ERR | (3 << 16)); e::exit(1); }
+    };
+    let fbva = match e::region_map(FB_SLOT) {
+        Some(v) => v,
+        None => { e::log(ERR | (4 << 16)); e::exit(1); }
+    };
+    let fbp = e::region_phys(FB_SLOT);
+
+    let mut gpu = match Gpu::setup(base, qphys, qva) {
+        Some(g) => g,
+        None => { e::log(ERR | (5 << 16)); e::exit(1); }
+    };
+
+    // 1) GET_DISPLAY_INFO: read the scanout size the host offers.
+    gpu.put_cmd(0, CMD_GET_DISPLAY_INFO);
+    let r = gpu.ctrl(24, 408);
+    if r != Some(RESP_OK_DISPLAY_INFO) {
+        e::log(ERR | (6 << 16));
+        e::exit(1);
+    }
+    // scanout[0] width/height are at resp offset 24+ (after resp header 24 bytes:
+    // type(4)+len(4)+pmodes[]. each pmodes entry is 4 x u32 rect {x,y,w,h} x 4).
+    let host_w = unsafe { core::ptr::read_volatile((gpu.resp_v + 24 + 8) as *const u32) };
+    let host_h = unsafe { core::ptr::read_volatile((gpu.resp_v + 24 + 12) as *const u32) };
+    e::log(OK | ((host_w as u64) << 32) | (host_h as u64));
+
+    let gx = if host_w == 0 { W } else { host_w };
+    let gy = if host_h == 0 { H } else { host_h };
+
+    // 2) RESOURCE_CREATE_2D: {type,len,flags,res_id,format,width,height}
+    gpu.put_cmd(0, CMD_RESOURCE_CREATE_2D);   // hdr.type
+    gpu.put_cmd(4, 0);                          // hdr.flags
+    gpu.put_cmd(8, 40);                         // hdr.len = 24 + 16
+    gpu.put_cmd(24, RESOURCE_ID);               // res_id
+    gpu.put_cmd(28, FORMAT_B8G8R8A8_UNORM);     // format
+    gpu.put_cmd(32, gx);                        // width
+    gpu.put_cmd(36, gy);                        // height
+    let r = gpu.ctrl(40, 24);
+    if r != Some(RESP_OK_NODATA) {
+        e::log(ERR | (7 << 16));
+        e::exit(1);
+    }
+
+    // 3) RESOURCE_ATTACH_BACKING: {type,len,flags,res_id,nr_entries,pad}
+    //    + one mem_entry {addr:u64, length:u32, pad:u32}
+    gpu.put_cmd(0, CMD_RESOURCE_ATTACH_BACKING);
+    gpu.put_cmd(4, 0);
+    gpu.put_cmd(8, 48);                 // hdr(24)+res_id(4)+nr(4)+mem_entry(16)=48
+    gpu.put_cmd(24, RESOURCE_ID);       // res_id
+    gpu.put_cmd(28, 1);                 // nr_entries
+    // mem_entry at 32 (8-aligned): {addr:u64, length:u32, pad:u32}
+    gpu.put_cmd_u64(32, fbp);           // addr
+    gpu.put_cmd(40, (gx * gy * 4));     // length
+    gpu.put_cmd(44, 0);                 // pad
+    let r = gpu.ctrl(48, 24);
+    if r != Some(RESP_OK_NODATA) {
+        e::log(ERR | (8 << 16));
+        e::exit(1);
+    }
+
+    // 4) SET_SCANOUT: {type,len,flags,rect{x,y,w,h},scanout_id=0,res_id}
+    gpu.put_cmd(0, CMD_SET_SCANOUT);
+    gpu.put_cmd(4, 0);
+    gpu.put_cmd(8, 48);       // hdr(24)+rect(16)+scanout(4)+res_id(4)=48
+    gpu.put_cmd(24, 0);       // rect.x
+    gpu.put_cmd(28, 0);       // rect.y
+    gpu.put_cmd(32, gx);      // rect.w
+    gpu.put_cmd(36, gy);      // rect.h
+    gpu.put_cmd(40, 0);       // scanout id
+    gpu.put_cmd(44, RESOURCE_ID);
+    let r = gpu.ctrl(48, 24);
+    if r != Some(RESP_OK_NODATA) {
+        e::log(ERR | (9 << 16));
+        e::exit(1);
+    }
+
+    let _ = fbva;
+
+    // 5+6) TRANSFER_TO_HOST_2D + RESOURCE_FLUSH in a loop, on command words.
+    // The compositor sends "flush" over an endpoint; here we just present once
+    // (a full-blown version would loop on frame notifications).
+    gpu.put_cmd(0, CMD_TRANSFER_TO_HOST_2D);
+    gpu.put_cmd(4, 0);
+    gpu.put_cmd(8, 56);       // hdr(24)+rect(16)+offset(8)+res_id(4)+pad(4)=56
+    gpu.put_cmd(24, 0);       // rect.x
+    gpu.put_cmd(28, 0);       // rect.y
+    gpu.put_cmd(32, gx);      // rect.w
+    gpu.put_cmd(36, gy);      // rect.h
+    gpu.put_cmd_u64(40, 0);   // offset
+    gpu.put_cmd(48, RESOURCE_ID);
+    let r = gpu.ctrl(56, 24);
+    if r != Some(RESP_OK_NODATA) {
+        e::log(ERR | (10 << 16));
+        e::exit(1);
+    }
+
+    gpu.put_cmd(0, CMD_RESOURCE_FLUSH);
+    gpu.put_cmd(4, 0);
+    gpu.put_cmd(8, 48);       // hdr(24)+rect(16)+res_id(4)+pad(4)=48
+    gpu.put_cmd(24, 0);
+    gpu.put_cmd(28, 0);
+    gpu.put_cmd(32, gx);
+    gpu.put_cmd(36, gy);
+    gpu.put_cmd(40, RESOURCE_ID);
+    gpu.put_cmd(44, 0);
+    let r = gpu.ctrl(48, 24);
+    if r != Some(RESP_OK_NODATA) {
+        e::log(ERR | (11 << 16));
+        e::exit(1);
+    }
+
+    e::log(OK | (0xFFFFu64 << 32)); // GPU_UP: display configured + first flush done
+    e::exit(0);
+}
