@@ -160,7 +160,7 @@ pub extern "C" fn _start() -> ! {
         // CPUID always VM-exits (reason 10) regardless of control bits; HLT-exiting
         // is not exposed under nested KVM. The VMM handles each CPUID exit by
         // advancing GUEST_RIP by 2 and VMRESUME-ing — a real exit-dispatch loop. ---
-        let code = [0x0F, 0xA2, 0xF4]; // CPUID; HLT
+        let code = [0x0F, 0xA2, 0x0F, 0xA2, 0x0F, 0xA2, 0xF4]; // 3x CPUID then HLT (HLT not reached)
         for (i, b) in code.iter().enumerate() {
             core::ptr::write_volatile((rgn_va + G_CODE + i) as *mut u8, *b);
         }
@@ -296,15 +296,26 @@ pub extern "C" fn _start() -> ! {
 
     let do_run = true;
     if do_run {
-        let reason = e::vcpu_run(slot);
-        if reason == u64::MAX {
-            let err = e::vcpu_exitinfo(slot, 0) & 0xffff;
-            e::log(0xDEFF | (err << 16));
-        } else {
-            e::log(ENTERED);
+        let mut cpuid = 0u32;
+        for _ in 0..8 {
+            let reason = e::vcpu_run(slot);
+            if reason == u64::MAX {
+                let err = e::vcpu_exitinfo(slot, 0) & 0xffff;
+                e::log(0xDEFF | (err << 16));
+                break;
+            }
             e::log(0xDE02 | ((reason & 0xffff) << 16));
-            if reason == 10 { e::log(0xDE0A); } // guest ran (CPUID exit)
+            if reason == 10 { // CPUID: advance RIP by 2 and VMRESUME
+                cpuid += 1;
+                if cpuid >= 3 { break; } // handled all 3 CPUIDs; don't resume into HLT
+                let rip = e::vcpu_vmread(slot, 0x681e);
+                e::vcpu_vmwrite(slot, 0x681e, rip + 2);
+            } else {
+                break;
+            }
         }
+        e::log(ENTERED);
+        e::log(0xDE0B | ((cpuid as u64 & 0xffff) << 16));
     }
     e::exit(0);
 }
