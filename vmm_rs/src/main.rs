@@ -358,6 +358,7 @@ pub extern "C" fn _start() -> ! {
     for _ in 0..6000 {
         let reason = e::vcpu_run(slot);
         n += 1;
+        e::log(0xDE70u64 | (((reason & 0xffff) as u64) << 16)); // raw reason each iter
         if reason == 0xFFFF || reason == u64::MAX {
             // VM-entry failed: report the VM-instruction-error (in exit_qual).
             // VM-entry failed. exitinfo(0) holds the VM-instruction-error stashed by
