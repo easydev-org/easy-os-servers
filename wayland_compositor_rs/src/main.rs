@@ -24,6 +24,8 @@ const CLIENT_EP: u64 = 100;
 const FB_SLOT: usize = 1;
 // Notification (SEND) to signal the GPU/display driver that a new frame is ready.
 const FB_NOTIF_SLOT: usize = 2;
+const INPUT_EVENT_SLOT: usize = 8; // shared input-event ring from the input driver
+const INPUT_NOTIF_SLOT: usize = 9; // Notification (RECV): "input event ready"
 const FB_W: i32 = 1920;
 const FB_H: i32 = 1080;
 
@@ -88,10 +90,52 @@ pub extern "C" fn _start() -> ! {
         }
         OutEvent::ProtocolError => e::log(ERR),
     };
+    // Phase 1: serve the client until it disconnects (bring-up + first frames).
     loop {
         match serve_step(&mut t, &mut acc, &mut acc_len, &mut sess, &mut on_event) {
-            ServeStep::Closed => e::exit(0),
+            ServeStep::Closed => break,
             _ => {}
         }
+    }
+
+    // Phase 2: live input loop. Block until the input driver signals an event,
+    // read it from the shared ring, drive the session (click/move/key), re-render
+    // and hand the new frame to the GPU. Fully event-driven.
+    let ev = match e::map_shared(INPUT_EVENT_SLOT) { Some(p) => p, None => e::exit(0) };
+    let mut last_seq = unsafe { core::ptr::read_volatile(ev as *const u64) };
+    loop {
+        let _bits = e::wait_notify(INPUT_NOTIF_SLOT);
+        let p = ev as *const u64;
+        let seq = unsafe { core::ptr::read_volatile(p) };
+        if seq == last_seq {
+            continue;
+        }
+        last_seq = seq;
+        let etype = unsafe { core::ptr::read_volatile(p.add(1)) };
+        let ecode = unsafe { core::ptr::read_volatile(p.add(2)) };
+        let eval = unsafe { core::ptr::read_volatile(p.add(3)) };
+        // Linux input: EV_KEY=1 (btn high=press), EV_REL=2, EV_ABS=3 (x=0,y=1)
+        match etype {
+            1 => {
+                // button press (BTN_LEFT=0x110, or any key) -> click at pointer
+                if ecode == 0x110 && eval == 1 {
+                    let (px, py) = sess.pointer_pos();
+                    let hit = sess.pointer_click(px, py);
+                    e::log(0xA100 | (hit.unwrap_or(0) as u64 & 0xffff));
+                } else {
+                    sess.keyboard_key(ecode as u32, eval != 0);
+                }
+            }
+            2 | 3 => {
+                // relative/absolute pointer movement (accumulate)
+                let (cx, cy) = sess.pointer_pos();
+                let (nx, ny) = if ecode == 0 { (eval as i32, cy >> 8) } else { (cx >> 8, eval as i32) };
+                sess.pointer_motion(nx << 8, ny << 8);
+            }
+            _ => {}
+        }
+        // Re-render and present the new frame to the GPU.
+        let _h = sess.render_frame();
+        e::notify_bits(FB_NOTIF_SLOT, 1);
     }
 }

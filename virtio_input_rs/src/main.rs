@@ -24,6 +24,8 @@ const QPAGE_SLOT: usize = 2;
 const EVPAGE_SLOT: usize = 3; // pool of event buffers
 const NOTIF_SLOT: usize = 4;  // Notification to bind the device IRQ to (RECV)
 const CFG_SLOT: usize = 5;    // config page: u64 GSI at offset 0
+const EVENT_SLOT: usize = 6;  // shared event ring the compositor consumes
+const IN_NOTIF_SLOT: usize = 7; // Notification (SEND) to signal "input ready"
 
 // virtio-mmio regs (legacy)
 const R_MAGIC: usize = 0x000;
@@ -146,6 +148,7 @@ pub extern "C" fn _start() -> ! {
     // Bind the device IRQ (GSI passed in the config page) to our Notification, then
     // BLOCK until the device raises an interrupt — fully event-driven input, the
     // way an OS virtio-input driver works (no busy-polling).
+    let evpage = e::map_shared(EVENT_SLOT);
     let mut gsi_valid = false;
     if let Some(cfg) = e::map_shared(CFG_SLOT) {
         let gsi = unsafe { core::ptr::read_volatile(cfg as *const u64) } as u8;
@@ -184,6 +187,20 @@ pub extern "C" fn _start() -> ! {
                 if etype == EV_KEY || etype == EV_REL || etype == EV_ABS {
                     got += 1;
                     e::log(EVENT | ((etype as u64) << 16) | ((ecode as u64) << 32) | ((eval as u64 & 0xffff) << 48));
+                    // Publish to the shared event ring the compositor reads:
+                    // [0]=seq++ [8]=type [16]=code [24]=value
+                    if let Some(ev) = evpage {
+                        unsafe {
+                            let p = ev as *mut u64;
+                            let seq = core::ptr::read_volatile(p);
+                            core::ptr::write_volatile(p.add(1), etype as u64);
+                            core::ptr::write_volatile(p.add(2), ecode as u64);
+                            core::ptr::write_volatile(p.add(3), eval as u64);
+                            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                            core::ptr::write_volatile(p, seq.wrapping_add(1)); // publish seq last
+                        }
+                        e::notify_bits(IN_NOTIF_SLOT, 1);
+                    }
                 }
                 unsafe {
                     avail.add(2 + ((last_used as usize) % qnum)).write_volatile(slot as u16);
