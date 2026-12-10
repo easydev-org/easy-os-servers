@@ -248,7 +248,7 @@ pub extern "C" fn _start() -> ! {
 
     // Execution controls WITHOUT EPT (nested KVM shadow-pages). HLT exiting +
     // ext-int exiting, 64-bit host & guest.
-    let mut pri = ctl((1 << 31) | (1 << 7), pri_msr); // 2nd controls + HLT exit
+    let mut pri = ctl((1 << 31) | (1 << 7) | (1 << 24) | (1 << 25), pri_msr); // 2nd + HLT + io-exit + io-bitmaps
     let sec = ctl((1 << 1) | (1 << 7), sec_msr);        // enable EPT + unrestricted guest (32-bit prot, PG=0)
     let sec = (sec | must_be_set(sec_msr)) & may_be_set(sec_msr);
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
@@ -258,7 +258,7 @@ pub extern "C" fn _start() -> ! {
 
     let mut ok = true;
     ok &= e::vcpu_vmwrite(slot, CTL_PIN, pin as u64);
-    ok &= e::vcpu_vmwrite(slot, 0x482e, 0x100000); // preemption timer -> periodic tick
+    ok &= e::vcpu_vmwrite(slot, 0x482e, 0x2000); // preemption timer (small)
     ok &= e::vcpu_vmwrite(slot, CTL_PRIMARY, pri as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_SECONDARY, sec as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_EXIT, exi as u64);
@@ -375,6 +375,13 @@ pub extern "C" fn _start() -> ! {
     e::log(0xDE20); // all mechanism writes done from ring 3
     // Linux boot protocol: ESI must point at boot_params (zero page) at entry.
     e::vcpu_setesi(slot, 0x90000); // rsi = boot_params (Linux boot protocol)
+    // Trap RTC/CMOS ports so we can emulate a stable time (no real RTC in the guest).
+    e::vcpu_trapio(slot, 0x70, true);
+    e::vcpu_trapio(slot, 0x71, true);
+    e::vcpu_trapio(slot, 0x40, true);
+    e::vcpu_trapio(slot, 0x41, true);
+    e::vcpu_trapio(slot, 0x42, true);
+    e::vcpu_trapio(slot, 0x43, true);
 
     // ---- Exit-dispatch loop: ALL policy lives here (NOVA-style). The kernel only
     // entered the guest, captured GPRs + exit reason + qual, and returned. We read
@@ -385,6 +392,7 @@ pub extern "C" fn _start() -> ! {
     let mut exit_ring = [0u64; 24];
     let mut spin_log = 0u64;
     let mut tsc_base = 0u64;
+    let mut rtc_index = 0u8;
     let mut cnt_a = 0u32; let mut cnt_1f = 0u32; let mut cnt_20 = 0u32; let mut cnt_30 = 0u32; let mut cnt_48 = 0u32; let mut cnt_12 = 0u32; let mut cnt_oth = 0u32;
     let mut exit_idx = 0usize;
     let mut ring = [0u64; 512];
@@ -636,9 +644,37 @@ pub extern "C" fn _start() -> ! {
                 break;
             }
             30 => {
-                // IO instruction: with IO-exiting off this shouldn't appear; if it
-                // does, just advance past it (KVM forwards serial when off).
+                // I/O instruction exit. exit_qual: [15]=in/out, [2:0]=size-1, [31:16]=port.
+                let q = e::vcpu_exitinfo(slot, 0);
+                let is_in = (q & 0x1) != 0;
+                let port = ((q >> 16) & 0xffff) as u16;
                 let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 1 } else { l } };
+                let rax = e::vcpu_getgpr(slot, 0);
+                if port >= 0x40 && port <= 0x43 {
+                    if spin_log < 40 { spin_log += 1; e::log(0xC600u64 | (((port as u64) & 0xffff) << 16)); e::log(0xC601u64 | (((is_in as u64) & 0xffff) << 16)); e::log(0xC602u64 | ((rax & 0xff) << 16)); }
+                }
+                if port == 0x70 && !is_in {
+                    rtc_index = (rax & 0xff) as u8;
+                } else if port == 0x71 && is_in {
+                    // Emulate a fixed RTC (BCD, 2000-01-01 00:00:00) with UIP=0.
+                    let val: u8 = match rtc_index & 0x7f {
+                        0x00 => 0x00, // seconds
+                        0x02 => 0x00, // minutes
+                        0x04 => 0x00, // hours
+                        0x06 => 0x01, // day-of-week (Sat)
+                        0x07 => 0x01, // day of month
+                        0x08 => 0x01, // month
+                        0x09 => 0x00, // year (00 -> 2000)
+                        0x0a => 0x26, // status A: divider (UIP=0, DV=010)
+                        0x0b => 0x02, // status B: 24h BCD
+                        0x0c => 0x00, // status C
+                        0x0d => 0x80, // status D: VRT set
+                        0x32 => 0x20, // century (BCD 20)
+                        _ => 0x00,
+                    };
+                    let ne = (rax & !0xff) | (val as u64);
+                    e::vcpu_setgpr(slot, 0, ne);
+                }
                 e::vcpu_vmwrite(slot, 0x681e, rip + ilen);
             }
             37 => {
@@ -691,15 +727,19 @@ pub extern "C" fn _start() -> ! {
                 break;
             }
             52 => {
+                cnt_oth += 1;
+                if spin_log < 200 { spin_log += 1; let rp = e::vcpu_vmread(slot, 0x681e); e::log(0xC500u64 | ((rp & 0xffff) << 16)); e::log(0xC501 | (((rp>>16)&0xffff)<<16)); e::log(0xC502 | (((rp>>32)&0xffff)<<16)); e::log(0xC503 | (((rp>>48)&0xffff)<<16)); }
                 // Preemption timer tick: inject a PIC timer interrupt (vector 0x20) so the
                 // kernel's jiffies/PIT emulation advances. Only inject if the guest has IF=1
                 // and no interrupt shadow so we don't violate VM-entry rules.
                 let rfl = e::vcpu_vmread(slot, 0x6820);
-                if (rfl & 0x200) != 0 { // IF set
-                    // VM-entry interruption-info (0x4016): valid=1(bit31), type=0(ext int), vector=0x20
+                let ifset = (rfl & 0x200) != 0;
+                cnt_oth += 1;
+                if (cnt_oth & 0x1f) == 0 && spin_log < 20 { spin_log += 1; let rp = e::vcpu_vmread(slot, 0x681e); e::log(0xC500u64 | ((rp & 0xffff) << 16)); e::log(0xC501 | (((rp>>16)&0xffff)<<16)); e::log(0xC502 | (((rp>>32)&0xffff)<<16)); e::log(0xC503 | (((rp>>48)&0xffff)<<16)); }
+                if ifset {
                     e::vcpu_vmwrite(slot, 0x4016, 0x8000_0020);
                 }
-                e::vcpu_vmwrite(slot, 0x482e, 0x100000);
+                e::vcpu_vmwrite(slot, 0x482e, 0x2000);
             }
             _ => { e::log(0xDE98u64 | (((reason & 0xffff) as u64) << 16)); break; }
         }
