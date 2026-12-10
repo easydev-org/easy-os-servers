@@ -367,7 +367,7 @@ pub extern "C" fn _start() -> ! {
             e::log(0xDEFFu64 | ((ie & 0xffff) << 16));
             break;
         }
-        let rip = e::vcpu_vmread(slot, 0x681e); // GUEST_RIP (after the exiting insn)
+        let rip = e::vcpu_vmread(slot, 0x681e);
         match reason {
             10 => {
                 // CPUID: leaf=EAX, subleaf=ECX (captured pre-exec). Run cpuid on the
