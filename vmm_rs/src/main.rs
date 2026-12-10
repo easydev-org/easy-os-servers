@@ -455,22 +455,31 @@ pub extern "C" fn _start() -> ! {
                 break;
             }
             0 => {
-                // Synchronous exception: log vector+fault rip (diag), then stop.
-                let info = e::vcpu_vmread(slot, 0x4404);
-                let exc_rip = e::vcpu_vmread(slot, 0x681e);
+                let info = e::vcpu_vmread(slot, 0x4404);   // VM-exit interruption info (vector)
+                let errc = e::vcpu_vmread(slot, 0x4406);    // error code (PF error bits)
+                let erip = e::vcpu_vmread(slot, 0x681e);
+                let gla = e::vcpu_vmread(slot, 0x640a);     // guest linear address
+                let cr3 = e::vcpu_vmread(slot, 0x6802) & !0xfffu64;
                 e::log(0xDE92u64 | (((info & 0xff) as u64) << 16));
-                e::log(0xDE93u64 | ((exc_rip & 0xffff) << 16));
-                e::log(0xDE94u64 | (((exc_rip >> 16) & 0xffff) << 16));
-                let gla = e::vcpu_vmread(slot, 0x640a);
-                let eq = e::vcpu_vmread(slot, 0x6400); // exit qualification (PF error bits)
-                e::log(0xDE9Du64 | ((eq & 0xffff) << 16));
-                let cr3 = e::vcpu_vmread(slot, 0x6802);
-                e::log(0xDE9Eu64 | ((cr3 & 0xffff) << 16));
-                let gcr0 = e::vcpu_vmread(slot, 0x6800);
-                e::log(0xDE9Fu64 | (((gcr0>>31)&1) << 16)); // PG bit
+                e::log(0xDE93u64 | ((erip & 0xffff) << 16));
+                e::log(0xDE94u64 | (((erip >> 16) & 0xffff) << 16));
+                e::log(0xDE9Du64 | ((errc & 0xffff) << 16));   // PF error code
                 e::log(0xDE9Au64 | ((gla & 0xffff) << 16));
                 e::log(0xDE9Bu64 | (((gla >> 16) & 0xffff) << 16));
                 e::log(0xDE9Cu64 | (((gla >> 32) & 0xffff) << 16));
+                e::log(0xDE9Eu64 | ((cr3 & 0xffff) << 16));
+                // 4-level walk of CR3 for GLA (4K pages): PML4->PDPT->PD->PT.
+                let rd = |g: usize| -> u64 { unsafe { core::ptr::read_volatile((rgn_va + g) as *const u64) } };
+                let g = gla as usize;
+                let pml4e = rd(cr3 as usize + ((g>>39)&0x1ff)*8);
+                let pde_g = (pml4e & 0x000f_ffff_ffff_f000) as usize;
+                let pdpte = if pml4e&1!=0 { rd(pde_g + ((g>>30)&0x1ff)*8) } else {0};
+                let pd_g = (pdpte & 0x000f_ffff_ffff_f000) as usize;
+                let pde = if pdpte&1!=0 && pdpte&0x80==0 { rd(pd_g + ((g>>21)&0x1ff)*8) } else {0};
+                e::log(0xDEA0u64 | ((pml4e & 0xffff) << 16));
+                e::log(0xDEA1u64 | ((pdpte & 0xffff) << 16));
+                e::log(0xDEA2u64 | ((pde & 0xffff) << 16));
+                e::log(0xDEA3u64 | (((pde>>16)&0xffff) << 16));
                 break;
             }
             48 => {
