@@ -32,8 +32,8 @@ const FB_SLOT: usize = 3;
 // driver blocks here and presents on wake — event-driven, like an OS page-flip.
 const FB_NOTIF_SLOT: usize = 4;
 
-const W: u32 = 512;
-const H: u32 = 512;
+const W: u32 = 1920;
+const H: u32 = 1080;
 
 // virtio-mmio register offsets (legacy)
 const R_MAGIC: usize = 0x000;
