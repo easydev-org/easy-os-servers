@@ -491,6 +491,18 @@ pub extern "C" fn _start() -> ! {
                 let gla = e::vcpu_vmread(slot, 0x640a);     // guest linear address
                 let cr3 = e::vcpu_vmread(slot, 0x6802) & !0xfffu64;
                 e::log(0xDE92u64 | (((info & 0xff) as u64) << 16));
+                let rsp = e::vcpu_vmread(slot, 0x681c);
+                let cr0 = e::vcpu_vmread(slot, 0x6800);
+                let cr4 = e::vcpu_vmread(slot, 0x6804);
+                let efer = e::vcpu_vmread(slot, 0x2806);
+                let csar = e::vcpu_vmread(slot, 0x4816);
+                let rip64 = e::vcpu_vmread(slot, 0x681e);
+                e::log(0xDEB0u64 | ((rsp & 0xffff) << 16)); e::log(0xDEB1 | (((rsp>>16)&0xffff)<<16)); e::log(0xDEB2 | (((rsp>>32)&0xffff)<<16));
+                e::log(0xDEB3u64 | ((cr0 & 0xffff) << 16));
+                e::log(0xDEB4u64 | ((cr4 & 0xffff) << 16));
+                e::log(0xDEB5u64 | ((efer & 0xffff) << 16));
+                e::log(0xDEB6u64 | ((csar & 0xffff) << 16));
+                e::log(0xDEB7u64 | ((rip64 & 0xffff) << 16)); e::log(0xDEB8 | (((rip64>>16)&0xffff)<<16)); e::log(0xDEB9 | (((rip64>>32)&0xffff)<<16)); e::log(0xDEBA | (((rip64>>48)&0xffff)<<16));
                 e::log(0xDE93u64 | ((erip & 0xffff) << 16));
                 e::log(0xDE94u64 | (((erip >> 16) & 0xffff) << 16));
                 e::log(0xDE9Du64 | ((errc & 0xffff) << 16));   // PF error code
