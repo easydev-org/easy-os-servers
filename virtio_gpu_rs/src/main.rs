@@ -29,8 +29,8 @@ const DEV_SLOT: usize = 1;
 const QPAGE_SLOT: usize = 2;
 const FB_SLOT: usize = 3;
 
-const W: u32 = 320;
-const H: u32 = 240;
+const W: u32 = 64;
+const H: u32 = 64;
 
 // virtio-mmio register offsets (legacy)
 const R_MAGIC: usize = 0x000;

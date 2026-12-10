@@ -1,0 +1,195 @@
+//! virtio-input driver (ring 3, no_std) for easyos.
+//!
+//! Reads input events from a virtio-input device (keyboard/tablet/mouse) via its
+//! event virtqueue and turns them into normalized events the compositor consumes.
+//! This is the input half of "qemu + a display you can actually operate": the GPU
+//! driver puts pixels on the scanout, this driver delivers the keystrokes/pointer
+//! that drive the desktop.
+//!
+//! Protocol: the driver posts a ring of `virtio_input_event { type:u16, code:u16,
+//! value:u32 }` buffers; the device fills them as events occur. We drain the used
+//! ring, decode Linux input event codes (EV_KEY=1, EV_REL=2, EV_ABS=3), and log a
+//! compact summary (and would forward to the compositor over an endpoint).
+//!
+//! virtio-mmio legacy transport, same as the blk/gpu drivers.
+
+#![no_std]
+#![no_main]
+#![allow(unsafe_code)]
+
+use libeasyrt as e;
+
+const DEV_SLOT: usize = 1;
+const QPAGE_SLOT: usize = 2;
+const EVPAGE_SLOT: usize = 3; // pool of event buffers
+
+// virtio-mmio regs (legacy)
+const R_MAGIC: usize = 0x000;
+const R_VERSION: usize = 0x004;
+const R_DEVICE_ID: usize = 0x008;
+const R_DEVFEA: usize = 0x010;
+const R_DRVFEA: usize = 0x020;
+const R_GPSIZE: usize = 0x028;
+const R_QSEL: usize = 0x030;
+const R_QNUMMAX: usize = 0x034;
+const R_QNUM: usize = 0x038;
+const R_QALIGN: usize = 0x03c;
+const R_QPFN: usize = 0x040;
+const R_QNOTIFY: usize = 0x050;
+const R_ISTATUS: usize = 0x060;
+const R_IACK: usize = 0x064;
+const R_STATUS: usize = 0x070;
+
+const S_ACK: u32 = 1;
+const S_DRIVER: u32 = 2;
+const S_OK: u32 = 4;
+
+// Linux input event types
+const EV_KEY: u16 = 1;
+const EV_REL: u16 = 2;
+const EV_ABS: u16 = 3;
+
+const UP: u64 = 0xC000;
+const EVENT: u64 = 0xC001; // tag with type<<16 | code in payload
+const INPUT_READY: u64 = 0xC0FF; // "we received a real event from the device"
+
+#[inline]
+fn rd(base: usize, off: usize) -> u32 {
+    unsafe { core::ptr::read_volatile((base + off) as *const u32) }
+}
+#[inline]
+fn wr(base: usize, off: usize, v: u32) {
+    unsafe { core::ptr::write_volatile((base + off) as *mut u32, v) }
+}
+
+#[repr(C)]
+struct Desc {
+    addr: u64,
+    len: u32,
+    flags: u16,
+    next: u16,
+}
+
+const NQ: usize = 8;
+const EVDESC: usize = 8; // bytes per virtio_input_event
+
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn _start() -> ! {
+    e::log(UP);
+    let base = match e::device_map(DEV_SLOT) {
+        Some(b) => b,
+        None => { e::log(0xC0FF | (1 << 16)); e::exit(1); }
+    };
+    let qphys = e::shared_phys(QPAGE_SLOT);
+    let qva = match e::map_shared(QPAGE_SLOT) {
+        Some(v) => v,
+        None => { e::log(0xC0FF | (2 << 16)); e::exit(1); }
+    };
+    // Event buffer page: NQ slots of 8 bytes each (one per descriptor).
+    let evphys = e::shared_phys(EVPAGE_SLOT);
+    let evva = match e::map_shared(EVPAGE_SLOT) {
+        Some(v) => v,
+        None => { e::log(0xC0FF | (3 << 16)); e::exit(1); }
+    };
+
+    // Legacy init.
+    if rd(base, R_MAGIC) != 0x74726976 {
+        e::log(0xC0FF | (4 << 16));
+        e::exit(1);
+    }
+    wr(base, R_STATUS, 0);
+    wr(base, R_STATUS, S_ACK);
+    wr(base, R_STATUS, S_ACK | S_DRIVER);
+    let _ = rd(base, R_DEVFEA);
+    wr(base, R_DRVFEA, 0);
+    wr(base, R_GPSIZE, 4096);
+    wr(base, R_QSEL, 0); // event queue (queue 0 for virtio-input)
+    let qmax = rd(base, R_QNUMMAX);
+    if qmax == 0 {
+        e::log(0xC0FF | (5 << 16));
+        e::exit(1);
+    }
+    let qnum = if qmax < NQ as u32 { qmax as usize } else { NQ };
+    wr(base, R_QNUM, qnum as u32);
+    wr(base, R_QALIGN, 2048);
+    wr(base, R_QPFN, (qphys / 4096) as u32);
+    wr(base, R_STATUS, S_ACK | S_DRIVER | S_OK);
+
+    // Ring layout inside the queue page: descs (16B*qnum) | avail | used.
+    let desc = qva as *mut Desc;
+    let avail = (qva + 128) as *mut u16;
+    let _used = (qva + 2048) as *mut u16;
+
+    // Post all event buffers as device-writable descriptors.
+    for i in 0..qnum {
+        unsafe {
+            desc.add(i).write(Desc {
+                addr: evphys + (i * EVDESC) as u64,
+                len: EVDESC as u32,
+                flags: 2, // DESC_F_WRITE
+                next: 0,
+            });
+            avail.add(2 + i).write_volatile(i as u16); // avail.ring[i] = desc i
+        }
+    }
+    unsafe {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        avail.add(1).write_volatile(qnum as u16); // avail.idx = qnum
+    }
+    wr(base, R_QNOTIFY, 0);
+
+    e::log(0xC0D0); // SETUP_OK: device configured, event queue posted
+
+    // Drain the used ring for events (bounded loop so the boot test terminates).
+    let used = (qva + 2048) as *mut u16;
+    let mut last_used = 0u16;
+    let mut got = 0u64;
+    let mut spins: u64 = 0;
+    while spins < 20_000_000 {
+        spins += 1;
+        let u = unsafe { used.add(1).read_volatile() };
+        if u == last_used {
+            continue;
+        }
+        while last_used != u {
+            let slot = (last_used % qnum as u16) as usize;
+            let ring = (qva + 2048 + 4) as *const u32; // used.ring[].id
+            let _id = unsafe { ring.add(2 * slot).read_volatile() };
+            let elen = unsafe { ring.add(2 * slot + 1).read_volatile() };
+            last_used = last_used.wrapping_add(1);
+            if elen as usize >= EVDESC {
+                // decode virtio_input_event { type:u16, code:u16, value:u32 }
+                let p = (evva + slot * EVDESC) as *const u8;
+                let etype = unsafe { u16::from_le_bytes([*p, *p.add(1)]) };
+                let ecode = unsafe { u16::from_le_bytes([*p.add(2), *p.add(3)]) };
+                let eval = unsafe {
+                    u32::from_le_bytes([*p.add(4), *p.add(5), *p.add(6), *p.add(7)])
+                };
+                if etype == EV_KEY || etype == EV_REL || etype == EV_ABS {
+                    got += 1;
+                    e::log(EVENT | ((etype as u64) << 16) | ((ecode as u64) << 32) | ((eval as u64 & 0xffff) << 48));
+                }
+                // repost the buffer
+                unsafe {
+                    avail.add(2 + ((last_used as usize) % qnum)).write_volatile(slot as u16);
+                    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                    avail.add(1).write_volatile(avail.add(1).read_volatile().wrapping_add(1));
+                }
+                wr(base, R_QNOTIFY, 0);
+            }
+        }
+        let isr = rd(base, R_ISTATUS);
+        wr(base, R_IACK, isr);
+        if got > 0 {
+            break; // we proved we can read a real device event
+        }
+    }
+
+    if got > 0 {
+        e::log(INPUT_READY | (got << 16));
+    } else {
+        e::log(0xC0FE); // no event seen (no input device activity) — not a failure
+    }
+    e::exit(0);
+}

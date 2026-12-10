@@ -18,11 +18,12 @@ use wayland::transport::{serve_step, ServeStep, Transport};
 
 // Capability layout granted by the kernel:
 //   EP 100      client connection (RECV)
-//   FB_SLOT     shared region: scanout framebuffer (READ|WRITE), FB_W*FB_H*4 bytes
+//   FB_SLOT     shared REGION: scanout framebuffer (READ|WRITE), FB_W*FB_H*4
+//               bytes — the SAME region the virtio-gpu driver scans out.
 const CLIENT_EP: u64 = 100;
 const FB_SLOT: usize = 1;
-const FB_W: i32 = 32;
-const FB_H: i32 = 32;
+const FB_W: i32 = 64;
+const FB_H: i32 = 64;
 
 const UP: u64 = 0xA000;
 const COMMITTED: u64 = 0xA001;
@@ -57,19 +58,22 @@ impl Transport for EasyTransport {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     e::log(UP);
-    let fbmem = match e::SharedPage::map(FB_SLOT, (FB_W * FB_H * 4) as usize) {
-        Some(p) => p,
+    let fbbase = match e::region_map(FB_SLOT) {
+        Some(v) => v,
         None => { e::log(ERR); e::exit(1); }
     };
     // SAFETY: the kernel guarantees FB_SLOT maps a region of >= FB_W*FB_H*4 bytes.
     let px: &mut [u32] = unsafe {
-        core::slice::from_raw_parts_mut(fbmem.base() as *mut u32, (FB_W * FB_H) as usize)
+        core::slice::from_raw_parts_mut(fbbase as *mut u32, (FB_W * FB_H) as usize)
     };
     let fb = match Framebuffer::new(FB_W, FB_H, FB_W, px) {
         Some(fb) => fb,
         None => { e::log(ERR); e::exit(1); }
     };
     let mut sess = Session::new(fb);
+    // Stand-in for the client's wl_shm buffer contents: a gradient. A full impl
+    // would read these bytes from the client's mapped shm region capability.
+    sess.paint_test_pattern(FB_W as usize, FB_H as usize);
     let mut t = EasyTransport;
     let mut acc = [0u8; 256];
     let mut acc_len = 0usize;
