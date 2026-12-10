@@ -156,14 +156,14 @@ pub extern "C" fn _start() -> ! {
         wr(rgn_va + G_PD,   (0u64) | P_PRESENT | P_WRITE | P_HUGE);
         let _ = G_PT;
 
-        // --- Guest code: `hlt` (0xF4) at GPA 0x8000 (= region offset 0x8000). ---
-        // Guest code: CPUID (0F A2) then HLT. HLT-exiting is NOT exposed to us under
-        // nested KVM (bit24 not in the nested allowed controls), so a bare HLT would
-        // halt the vCPU without exiting. CPUID always exits (reason 10) — the clean,
-        // unambiguous proof that VM-entry + guest execution + VM-exit all work.
-        core::ptr::write_volatile((rgn_va + G_CODE) as *mut u8, 0x0F);
-        core::ptr::write_volatile((rgn_va + G_CODE + 1) as *mut u8, 0xA2);
-        core::ptr::write_volatile((rgn_va + G_CODE + 2) as *mut u8, 0xF4);
+        // --- Guest code at GPA 0x8000: three CPUID (0F A2) instructions then HLT.
+        // CPUID always VM-exits (reason 10) regardless of control bits; HLT-exiting
+        // is not exposed under nested KVM. The VMM handles each CPUID exit by
+        // advancing GUEST_RIP by 2 and VMRESUME-ing — a real exit-dispatch loop. ---
+        let code = [0x0F, 0xA2, 0xF4]; // CPUID; HLT
+        for (i, b) in code.iter().enumerate() {
+            core::ptr::write_volatile((rgn_va + G_CODE + i) as *mut u8, *b);
+        }
     }
 
     // Capability MSRs.
@@ -303,9 +303,7 @@ pub extern "C" fn _start() -> ! {
         } else {
             e::log(ENTERED);
             e::log(0xDE02 | ((reason & 0xffff) << 16));
-            // reason 10 = CPUID: guest executed CPUID and VM-exited back to us.
-            // This is the end-to-end proof (VM-entry + execution + VM-exit).
-            if reason == 10 { e::log(0xDE0A); } // DE0A = guest ran (CPUID exit)
+            if reason == 10 { e::log(0xDE0A); } // guest ran (CPUID exit)
         }
     }
     e::exit(0);
