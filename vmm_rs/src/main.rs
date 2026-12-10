@@ -324,7 +324,7 @@ pub extern "C" fn _start() -> ! {
     // Exception bitmap: trap #DE(0), #UD(6), #GP(13), #PF(14) and #AC(17) so a guest
     // fault reaches us as reason 0 with the vector (instead of silently triple-
     // faulting), letting us see what Linux trips on. We re-inject it afterwards.
-    let exc_bitmap: u32 = 1 << 6; // trap only #UD; let guest handle its own #PF/#GP via its IDT
+    let exc_bitmap: u32 = 0; // trap nothing; guest handles all faults via its own IDT
     ok &= e::vcpu_vmwrite(slot, 0x4004, exc_bitmap as u64); // CTL_EXCEPTION_BITMAP
     // EFER: LME=1 and LMA=1. With the "IA-32e mode guest" entry control set, the
     // guest-state EFER.LMA must be 1 (SDM 26.3.1.4) — LMA=0 is invalid guest state.
@@ -358,6 +358,8 @@ pub extern "C" fn _start() -> ! {
     // GPR indices (Intel order used by the get/set syscalls):
     const RAX: u64 = 0; const RCX: u64 = 1; const RDX: u64 = 2; const RBX: u64 = 3;
     let mut n = 0u32;
+    let mut exit_ring = [0u64; 24];
+    let mut exit_idx = 0usize;
     let mut ring = [0u64; 512];
     let mut ridx = 0usize;
     let mut rdi_done = 0u64;
@@ -377,6 +379,7 @@ pub extern "C" fn _start() -> ! {
             break;
         }
         let rip = e::vcpu_vmread(slot, 0x681e);
+        exit_ring[exit_idx % 24] = rip; exit_idx += 1;
         match reason {
             10 => {
                 // CPUID: leaf=EAX, subleaf=ECX (captured pre-exec). Run cpuid on the
@@ -385,12 +388,16 @@ pub extern "C" fn _start() -> ! {
                 let sub  = e::vcpu_getgpr(slot, RCX) as u32;
                 e::log(0xDE40u64 | ((leaf as u64 & 0xffff) << 16));
                 e::log(0xDE41u64 | ((((leaf as u64) >> 16) & 0xffff) << 16));
-                let (mut a,b,mut c,mut d): (u32,u32,u32,u32);
+                let (mut a,mut b,mut c,mut d): (u32,u32,u32,u32);
                 unsafe { core::arch::asm!("push rbx","cpuid","mov {ebx:e},ebx","pop rbx",
                     inout("eax") leaf => a, inout("ecx") sub => c, ebx = out(reg) b, out("edx") d); }
                 // Hide the KVM hypervisor: clear CPUID.1:ECX bit31 (hypervisor present) so
                 // Linux does not try kvmclock (which needs host MSRs our guest can't read).
                 if leaf == 1 { c &= !(1u32 << 31); }
+                // Clear INVPCID (CPUID.7:0 EBX bit10): nested VMX here does not permit the
+                // INVPCID instruction -> #UD in native_flush_tlb_global. Linux then uses
+                // the legacy CR4.PGE TLB-flush path.
+                if leaf == 7 && sub == 0 { b &= !(1u32 << 10); }
                 e::vcpu_setgpr(slot, RAX, a as u64);
                 e::vcpu_setgpr(slot, RBX, b as u64);
                 e::vcpu_setgpr(slot, RCX, c as u64);
@@ -398,18 +405,18 @@ pub extern "C" fn _start() -> ! {
                 e::vcpu_vmwrite(slot, 0x681e, rip + 2);
             }
             31 => {
-                // RDMSR: index=ECX -> EAX:EDX via kernel MSR mechanism.
                 let msr = e::vcpu_getgpr(slot, RCX) as u32;
+                e::log(0xF800u64 | (((msr as u64) & 0xffff) << 16));
                 let val = e::msr_read(msr);
                 e::vcpu_setgpr(slot, RAX, val & 0xffff_ffff);
                 e::vcpu_setgpr(slot, RDX, (val >> 32) & 0xffff_ffff);
                 e::vcpu_vmwrite(slot, 0x681e, rip + 2);
             }
             32 => {
-                // WRMSR: index=ECX, value=EAX:EDX. EFER must go to VMCS guest EFER
-                // (gates long mode); other MSRs via the kernel MSR writer.
+                // WRMSR: index=ECX, value=EAX:EDX. EFER -> VMCS guest EFER (keep LMA);
+                // GS/FS/KERNEL_GS base -> VMCS guest fields; others emulated (no host write).
                 let msr = e::vcpu_getgpr(slot, RCX) as u32;
-                e::log(0xDE80u64 | ((msr as u64 & 0xffff) << 16));
+                e::log(0xF801u64 | (((msr as u64) & 0xffff) << 16));
                 let val = (e::vcpu_getgpr(slot, RAX) & 0xffff_ffff)
                         | ((e::vcpu_getgpr(slot, RDX) & 0xffff_ffff) << 32);
                 match msr {
@@ -527,6 +534,31 @@ pub extern "C" fn _start() -> ! {
                         }
                     }
                 }
+                let cr3 = e::vcpu_vmread(slot, 0x6802) & !0xfffu64;
+                let rdw = |g: u64| -> u64 { unsafe { core::ptr::read_volatile((rgn_va + (g as usize & 0x0fffffff)) as *const u64) } };
+                // walk fault rip -> phys
+                let mut ph = 0u64; let mut lk = 0u64;
+                let pml4e = rdw(cr3 + ((rip >> 39) & 0x1ff) * 8);
+                if pml4e & 1 != 0 {
+                    let pdpte = rdw((pml4e & 0x000f_ffff_ffff_f000) + ((rip >> 30) & 0x1ff) * 8);
+                    if pdpte & 1 != 0 {
+                        if pdpte & 0x80 != 0 { ph = (pdpte & 0x000f_ffff_c000_0000) | (rip & 0x3fff_ffff); lk = 1; }
+                        else {
+                            let pde = rdw((pdpte & 0x000f_ffff_ffff_f000) + ((rip >> 21) & 0x1ff) * 8);
+                            if pde & 1 != 0 {
+                                if pde & 0x80 != 0 { ph = (pde & 0x000f_ffff_ffe0_0000) | (rip & 0x1f_ffff); lk = 2; }
+                                else {
+                                    let pte = rdw((pde & 0x000f_ffff_ffff_f000) + ((rip >> 12) & 0x1ff) * 8);
+                                    if pte & 1 != 0 { ph = (pte & 0x000f_ffff_ffff_f000) | (rip & 0xfff); lk = 3; }
+                                }
+                            }
+                        }
+                    }
+                }
+                e::log(0xD000u64 | ((lk & 0xffff) << 16));
+                e::log(0xD001u64 | ((ph & 0xffff) << 16)); e::log(0xD002 | (((ph>>16)&0xffff)<<16)); e::log(0xD003 | (((ph>>32)&0xffff)<<16));
+                let mut w=0u64; if lk!=0 { for b in 0..8 { w |= (unsafe{core::ptr::read_volatile((rgn_va+(ph as usize & 0x0fffffff)+b) as *const u8)} as u64)<<(b*8);} }
+                e::log(0xD004u64 | ((w & 0xffff) << 16)); e::log(0xD005 | (((w>>16)&0xffff)<<16)); e::log(0xD006 | (((w>>32)&0xffff)<<16)); e::log(0xD007 | (((w>>48)&0xffff)<<16));
                 e::log(0xE00Fu64 | ((leaf_kind & 0xffff) << 16));
                 e::log(0xE010u64 | ((phys & 0xffff) << 16));
                 e::log(0xE011u64 | (((phys >> 16) & 0xffff) << 16));
@@ -596,6 +628,7 @@ pub extern "C" fn _start() -> ! {
             49 => {
                 let gpa = e::vcpu_vmread(slot, 0x2400);
                 let rip = e::vcpu_vmread(slot, 0x681e);
+        exit_ring[exit_idx % 24] = rip; exit_idx += 1;
                 let cr3 = e::vcpu_vmread(slot, 0x6802);
                 let gla = e::vcpu_vmread(slot, 0x640a);
                 e::log(0xE040u64 | ((gpa & 0xffff) << 16)); e::log(0xE041 | (((gpa>>16)&0xffff)<<16)); e::log(0xE042 | (((gpa>>32)&0xffff)<<16));
