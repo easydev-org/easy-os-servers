@@ -301,26 +301,31 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, 0x6818, 0); // IDTR base
     ok &= e::vcpu_vmwrite(slot, 0x4812, 0xFFFF); // GUEST_IDTR_LIMIT
     // Guest RIP = GPA 0x8000 (identity via guest PT + EPT).
-    ok &= e::vcpu_vmwrite(slot, GUEST_RIP, 0x100000); // entry of the VMM-loaded payload
+    ok &= e::vcpu_vmwrite(slot, GUEST_RIP, 0x100000); // entry: staged bzImage protected-mode code
 
     if !ok {
         e::log(FAIL | (3 << 16));
         e::exit(1);
     }
     e::log(0xDE20); // all mechanism writes done from ring 3
-    // Dump computed controls (lower 32 bits each) vs the TRUE_* low/high, to see
-    // if any bit is outside the nested-allowed set.
+    // Linux boot protocol: ESI must point at boot_params (zero page) at entry.
+    e::vcpu_setesi(slot, 0x90000);
 
-    let do_run = true;
-    if do_run {
-        for _ in 0..4 {
-            let reason = e::vcpu_run(slot);
-            if reason == u64::MAX || reason == 12 { break; }
+    // Run many exits: Linux's early boot does serial OUTs (forwarded to host by KVM
+    // when IO-exiting is off) and other I/O. Keep resuming until it HLTs/parks.
+    let mut n = 0u32;
+    for _ in 0..20000 {
+        let reason = e::vcpu_run(slot);
+        n += 1;
+        if reason == u64::MAX { break; }
+        if reason == 12 { break; } // HLT
+        // Advance RIP past the faulting instruction for non-HLT exits so we progress.
+        if reason == 30 || reason == 10 {
+            let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 1 } else { l } };
+            let rip = e::vcpu_vmread(slot, 0x681e);
+            e::vcpu_vmwrite(slot, 0x681e, rip + ilen);
         }
-        let v = unsafe { core::ptr::read_volatile((rgn_va + 0x3C00000) as *const u32) };
-        e::log(0xDE80 | ((v as u64 & 0xffff) << 16));
-        e::log(0xDE81 | (((v as u64 >> 16) & 0xffff) << 16));
-        e::log(ENTERED);
     }
+    e::log(0xDE90u64 | (((n as u64) & 0xffff) << 16)); // number of exits handled
     e::exit(0);
 }
