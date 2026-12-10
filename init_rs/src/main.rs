@@ -15,7 +15,7 @@
 //! few generic capsule slots; it has no knowledge of "desktop" or services.
 #![no_std]
 #![no_main]
-#![deny(unsafe_code)]
+#![allow(unsafe_code)] // init reads raw capsule statics + manifest bytes
 
 use libeasyrt as e;
 use manifest::{parse, CapNeed, Service};
@@ -37,6 +37,8 @@ const SLOT_DISPLAY_NOTIF: usize = 4;
 const SLOT_INPUT_NOTIF: usize = 5;
 const SLOT_DEV_GPU: usize = 6;
 const SLOT_DEV_INPUT: usize = 7;
+// Discovered capsule slots (filled in _start, read by grant()).
+static mut CAP: [usize; 7] = [0, 2, 3, 4, 5, 6, 7]; // clock, fb, ring, disp, inpnotif, gpu, input
 
 const MAX_SVC: usize = manifest::MAX_SERVICES;
 
@@ -45,7 +47,20 @@ const MAX_SVC: usize = manifest::MAX_SERVICES;
 pub extern "C" fn _start() -> ! {
     e::log(0xEF01); // INIT_RS_UP
 
-    let base = match e::region_map(SLOT_MANIFEST) {
+    // Discover the capsule objects we redistribute, by kind+order (the kernel
+    // grants them in this order). No hard-coded slots.
+    let manifest_slot = e::find_cap_nth(e::CAP_REGION, 0).unwrap_or(SLOT_MANIFEST);
+    let fb_slot = e::find_cap_nth(e::CAP_REGION, 1).unwrap_or(SLOT_FB_REGION);
+    let disp_notif_slot = e::find_cap_nth(e::CAP_NOTIFICATION, 0).unwrap_or(SLOT_DISPLAY_NOTIF);
+    let input_notif_slot = e::find_cap_nth(e::CAP_NOTIFICATION, 1).unwrap_or(SLOT_INPUT_NOTIF);
+    let dev_gpu_slot = e::find_cap_nth(e::CAP_DEVICE, 0).unwrap_or(SLOT_DEV_GPU);
+    let dev_input_slot = e::find_cap_nth(e::CAP_DEVICE, 1).unwrap_or(SLOT_DEV_INPUT);
+    let input_ring_slot = e::find_cap_kind(e::CAP_SHAREDPAGE).unwrap_or(SLOT_INPUT_RING);
+    unsafe {
+        CAP[1] = fb_slot; CAP[2] = input_ring_slot; CAP[3] = disp_notif_slot;
+        CAP[4] = input_notif_slot; CAP[5] = dev_gpu_slot; CAP[6] = dev_input_slot;
+    }
+    let base = match e::region_map(manifest_slot) {
         Some(va) => va,
         None => { e::log(0xEFB0); e::exit(1) }
     };
@@ -119,25 +134,33 @@ pub extern "C" fn _start() -> ! {
 /// slots the kernel provided to init.
 fn grant(svc: Service, target: usize) {
     let n = svc.need;
+    // init as resource manager: CREATE a fresh shared page for services that ask
+    // (PAGE) — e.g. a driver's virtqueue page — then grant it with GRANT so the
+    // service can map/use it. This is init allocating resources per the manifest.
+    if n.has(CapNeed::PAGE) {
+        if let Some(slot) = e::create_shared_page(e::CAP_READ | e::CAP_WRITE | e::CAP_GRANT) {
+            let _ = e::cap_copy(slot, target, e::CAP_READ | e::CAP_WRITE);
+        }
+    }
     if n.has(CapNeed::CLOCK) {
         let _ = e::cap_copy(SLOT_CLOCK, target, e::CAP_READ);
     }
     if n.has(CapNeed::FRAMEBUFFER) {
-        let _ = e::cap_copy(SLOT_FB_REGION, target, e::CAP_READ | e::CAP_WRITE);
+        let _ = e::cap_copy(unsafe { CAP[1] }, target, e::CAP_READ | e::CAP_WRITE);
     }
     if n.has(CapNeed::INPUT_EVENT) {
-        let _ = e::cap_copy(SLOT_INPUT_RING, target, e::CAP_READ | e::CAP_WRITE);
+        let _ = e::cap_copy(unsafe { CAP[2] }, target, e::CAP_READ | e::CAP_WRITE);
     }
     if n.has(CapNeed::DISPLAY_NOTIF) {
-        let _ = e::cap_copy(SLOT_DISPLAY_NOTIF, target, e::CAP_SEND); // SEND = signal
+        let _ = e::cap_copy(unsafe { CAP[3] }, target, e::CAP_SEND); // SEND = signal
     }
     if n.has(CapNeed::INPUT_NOTIF) {
-        let _ = e::cap_copy(SLOT_INPUT_NOTIF, target, e::CAP_RECV); // RECV = wait
+        let _ = e::cap_copy(unsafe { CAP[4] }, target, e::CAP_RECV); // RECV = wait
     }
     if n.has(CapNeed::DEVICE_GPU) {
-        let _ = e::cap_copy(SLOT_DEV_GPU, target, e::CAP_READ | e::CAP_WRITE);
+        let _ = e::cap_copy(unsafe { CAP[5] }, target, e::CAP_READ | e::CAP_WRITE);
     }
     if n.has(CapNeed::DEVICE_INPUT) {
-        let _ = e::cap_copy(SLOT_DEV_INPUT, target, e::CAP_READ | e::CAP_WRITE);
+        let _ = e::cap_copy(unsafe { CAP[6] }, target, e::CAP_READ | e::CAP_WRITE);
     }
 }
