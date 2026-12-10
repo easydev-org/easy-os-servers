@@ -1,62 +1,79 @@
-//! virtio-input driver (ring 3, no_std) for easyos.
+//! virtio-input driver (ring 3, no_std) for easyos — PERSISTENT.
 //!
 //! Reads input events from a virtio-input device (keyboard/tablet/mouse) via its
-//! event virtqueue and turns them into normalized events the compositor consumes.
-//! This is the input half of "qemu + a display you can actually operate": the GPU
-//! driver puts pixels on the scanout, this driver delivers the keystrokes/pointer
-//! that drive the desktop.
+//! event virtqueue and forwards them to the compositor through a shared event
+//! ring + notification. This is the input half of "qemu + a display you can
+//! actually operate": the GPU driver scans out pixels, this driver delivers the
+//! keystrokes/pointer motion that drive the desktop.
 //!
-//! Protocol: the driver posts a ring of `virtio_input_event { type:u16, code:u16,
-//! value:u32 }` buffers; the device fills them as events occur. We drain the used
-//! ring, decode Linux input event codes (EV_KEY=1, EV_REL=2, EV_ABS=3), and log a
-//! compact summary (and would forward to the compositor over an endpoint).
+//! MODERN virtio-mmio v2 ONLY (the device is rejected if VERSION < 2; run qemu
+//! with `-global virtio-mmio.force-legacy=false`).
 //!
-//! virtio-mmio legacy transport, same as the blk/gpu drivers.
+//! Design note (why we poll instead of blocking on the IRQ): the event queue is a
+//! classic used-ring; the device fills it and (optionally) raises an interrupt.
+//! We drain the used ring directly in a persistent loop and re-post each consumed
+//! buffer, yielding the CPU (sleep) only when the ring is empty. This keeps the
+//! driver alive for the whole life of the desktop and never stalls if an IRQ is
+//! missed or coalesced — the queue is the source of truth.
+//!
+//! Decoded events are published to a shared ring the compositor reads:
+//!   [0]=seq (monotonic, written LAST), [1]=type, [2]=code, [3]=value
+//! and the "input ready" Notification is signalled.
 
 #![no_std]
 #![no_main]
 #![allow(unsafe_code)]
 
 use libeasyrt as e;
+use core::sync::atomic::{fence, Ordering};
 
-const DEV_SLOT: usize = 1;
-const QPAGE_SLOT: usize = 2;
-const EVPAGE_SLOT: usize = 3; // pool of event buffers
-const NOTIF_SLOT: usize = 4;  // Notification to bind the device IRQ to (RECV)
-const CFG_SLOT: usize = 5;    // config page: u64 GSI at offset 0
-const EVENT_SLOT: usize = 6;  // shared event ring the compositor consumes
-const IN_NOTIF_SLOT: usize = 7; // Notification (SEND) to signal "input ready"
-
-// virtio-mmio regs (legacy)
+// virtio-mmio register offsets (modern v2)
 const R_MAGIC: usize = 0x000;
 const R_VERSION: usize = 0x004;
 const R_DEVICE_ID: usize = 0x008;
-const R_DEVFEA: usize = 0x010;
-const R_DRVFEA: usize = 0x020;
-const R_GPSIZE: usize = 0x028;
-const R_QSEL: usize = 0x030;
-const R_QNUMMAX: usize = 0x034;
-const R_QNUM: usize = 0x038;
-const R_QALIGN: usize = 0x03c;
-const R_QPFN: usize = 0x040;
+const R_STATUS: usize = 0x070;
 const R_QNOTIFY: usize = 0x050;
 const R_ISTATUS: usize = 0x060;
 const R_IACK: usize = 0x064;
-const R_STATUS: usize = 0x070;
+const R_QSEL: usize = 0x030;
+const R_QNUMMAX: usize = 0x034;
+const R_QNUM: usize = 0x038;
+const R_QREADY: usize = 0x044;
+const R_DEVFEA: usize = 0x010;
+const R_DRVFEA: usize = 0x020;
+const R_FEATSEL_DEV: usize = 0x014;
+const R_FEATSEL_DRV: usize = 0x024;
+const R_QDESC_LO: usize = 0x080;
+const R_QDESC_HI: usize = 0x084;
+const R_QDRV_LO: usize = 0x090;
+const R_QDRV_HI: usize = 0x094;
+const R_QDEV_LO: usize = 0x0a0;
+const R_QDEV_HI: usize = 0x0a4;
 
 const S_ACK: u32 = 1;
 const S_DRIVER: u32 = 2;
 const S_OK: u32 = 4;
 const S_FEATURES_OK: u32 = 8;
 
-// Linux input event types
+const DESC_F_WRITE: u16 = 2;
+
+// Ring layout inside the queue page (modern split virtqueue).
+const QNUM_MAX: usize = 32; // we post this many event buffers (<= device max)
+const AVAIL_OFF: usize = QNUM_MAX * 16; // avail ring follows the desc table
+const USED_OFF: usize = 2048; // used ring (page-relative, deterministic)
+
+// Linux input event types we care about.
+const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
 const EV_REL: u16 = 2;
 const EV_ABS: u16 = 3;
 
+// Log tags.
 const UP: u64 = 0xC000;
-const EVENT: u64 = 0xC001; // tag with type<<16 | code in payload
-const INPUT_READY: u64 = 0xC0FF; // "we received a real event from the device"
+const SETUP_OK: u64 = 0xC0D0;
+const EVENT: u64 = 0xC001;
+const NO_EVENT: u64 = 0xC0FE;
+const BAD: u64 = 0xC0EE;
 
 #[inline]
 fn rd(base: usize, off: usize) -> u32 {
@@ -75,194 +92,210 @@ struct Desc {
     next: u16,
 }
 
-const NQ: usize = 8;
-const EVDESC: usize = 8; // bytes per virtio_input_event
+const EVDESC: usize = 16; // bytes per virtio_input_event (type:u16,code:u16,value:u32 + pad)
 
 #[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     e::log(UP);
-    // Discover caps by kind+order (no hard-coded slots): init grants, in order,
-    // SharedPage#0=queue, #1=event pool, #2=cfg, #3=event ring; Notification#0=
-    // IRQ-wait (RECV), #1=signal-to-compositor (SEND); Device#0=MMIO.
-    let dev_slot = e::find_device().unwrap_or(DEV_SLOT);
-    let qslot = e::find_cap_nth(e::CAP_SHAREDPAGE, 0).unwrap_or(QPAGE_SLOT);
-    let evslot = e::find_cap_nth(e::CAP_SHAREDPAGE, 1).unwrap_or(EVPAGE_SLOT);
-    let cfgs = e::find_cap_nth(e::CAP_SHAREDPAGE, 2).unwrap_or(CFG_SLOT);
-    let rings = e::find_cap_nth(e::CAP_SHAREDPAGE, 3).unwrap_or(EVENT_SLOT);
-    let notif_irq = e::find_cap_nth(e::CAP_NOTIFICATION, 0).unwrap_or(NOTIF_SLOT);
-    let notif_sig = e::find_cap_nth(e::CAP_NOTIFICATION, 1).unwrap_or(IN_NOTIF_SLOT);
+
+    // Discover caps by kind+order (no hard-coded slots). init/kernel grants, in
+    // order: SharedPage#0=queue, #1=event pool, #2=cfg, #3=event ring;
+    // Notification#0=irq-wait (RECV), #1=signal-to-compositor (SEND); Device#0=MMIO.
+    let dev_slot = match e::find_device() {
+        Some(s) => s,
+        None => { e::log(BAD); e::exit(1); }
+    };
     let base = match e::device_map(dev_slot) {
         Some(b) => b,
-        None => { e::log(0xC0FF | (1 << 16)); e::exit(1); }
+        None => { e::log(BAD); e::exit(1); }
     };
-    e::log(0xC0ED | ((rd(base, 0x008) as u64 & 0xff) << 16) | (((base as u64 >> 9) & 0x7ff) << 24)); // devid + base>>9
+    if rd(base, R_MAGIC) != 0x7472_6976 {
+        e::log(BAD);
+        e::exit(1);
+    }
+    // MODERN v2 ONLY.
+    if rd(base, R_VERSION) < 2 {
+        e::log(BAD | (7 << 16)); // legacy not supported
+        e::exit(1);
+    }
+
+    let qslot = match e::find_cap_nth(e::CAP_SHAREDPAGE, 0) {
+        Some(s) => s, None => { e::log(BAD); e::exit(1); }
+    };
+    let evslot = match e::find_cap_nth(e::CAP_SHAREDPAGE, 1) {
+        Some(s) => s, None => { e::log(BAD); e::exit(1); }
+    };
+    let cfgslot = e::find_cap_nth(e::CAP_SHAREDPAGE, 2);
+    let ringslot = e::find_cap_nth(e::CAP_SHAREDPAGE, 3);
+    let notif_sig = e::find_cap_nth(e::CAP_NOTIFICATION, 1);
+
     let qphys = e::shared_phys(qslot);
     let qva = match e::map_shared(qslot) {
-        Some(v) => v,
-        None => { e::log(0xC0FF | (2 << 16)); e::exit(1); }
+        Some(v) => v, None => { e::log(BAD); e::exit(1); }
     };
     let evphys = e::shared_phys(evslot);
     let evva = match e::map_shared(evslot) {
-        Some(v) => v,
-        None => { e::log(0xC0FF | (3 << 16)); e::exit(1); }
+        Some(v) => v, None => { e::log(BAD); e::exit(1); }
     };
-
-    // Legacy init.
-    if rd(base, R_MAGIC) != 0x74726976 {
-        e::log(0xC0FF | (4 << 16));
-        e::exit(1);
-    }
-    let ver = rd(base, 0x004);
-
-    // Modern (v2) register offsets.
-    const R_STATUS_M: usize = 0x070;
-    const R_QDESC_LO: usize = 0x080;
-    const R_QDESC_HI: usize = 0x084;
-    const R_QDRV_LO: usize = 0x090;
-    const R_QDRV_HI: usize = 0x094;
-    const R_QDEV_LO: usize = 0x0a0;
-    const R_QDEV_HI: usize = 0x0a4;
-    const R_QREADY: usize = 0x044;
 
     // Common init: reset, ACK, DRIVER.
     wr(base, R_STATUS, 0);
     wr(base, R_STATUS, S_ACK);
     wr(base, R_STATUS, S_ACK | S_DRIVER);
 
-    // MODERN v2 ONLY. Reject legacy: the system requires virtio-mmio v2
-    // (run qemu with -global virtio-mmio.force-legacy=false).
-    if ver < 2 {
-        e::log(0xC0FF | (7 << 16)); // legacy not supported
+    // 64-bit feature negotiation; accept VIRTIO_F_VERSION_1 (bit 32).
+    wr(base, R_FEATSEL_DEV, 0); let _ = rd(base, R_DEVFEA);
+    wr(base, R_FEATSEL_DEV, 1); let _ = rd(base, R_DEVFEA);
+    wr(base, R_FEATSEL_DRV, 0); wr(base, R_DRVFEA, 0);
+    wr(base, R_FEATSEL_DRV, 1); wr(base, R_DRVFEA, 1); // VIRTIO_F_VERSION_1
+    wr(base, R_STATUS, S_ACK | S_DRIVER | S_FEATURES_OK);
+    if rd(base, R_STATUS) & S_FEATURES_OK == 0 {
+        e::log(BAD | (6 << 16));
         e::exit(1);
     }
-    // 64-bit feature negotiation, accept VIRTIO_F_VERSION_1 (bit 32).
-    wr(base, 0x014, 0); let _lo = rd(base, R_DEVFEA);
-    wr(base, 0x014, 1); let _hi = rd(base, R_DEVFEA);
-    wr(base, 0x024, 0); wr(base, R_DRVFEA, 0);
-    wr(base, 0x024, 1); wr(base, R_DRVFEA, 1); // VIRTIO_F_VERSION_1
-    wr(base, R_STATUS_M, S_ACK | S_DRIVER | S_FEATURES_OK);
-    if rd(base, R_STATUS_M) & S_FEATURES_OK == 0 {
-        e::log(0xC0FF | (6 << 16));
-        e::exit(1);
-    }
+
+    // Configure event queue (queue 0).
     wr(base, R_QSEL, 0);
-    let qmax = rd(base, R_QNUMMAX);
-    if qmax == 0 { e::log(0xC0FF | (5 << 16)); e::exit(1); }
-    let qnum = if qmax < NQ as u32 { qmax as usize } else { NQ };
+    let qmax = rd(base, R_QNUMMAX) as usize;
+    if qmax == 0 {
+        e::log(BAD | (5 << 16));
+        e::exit(1);
+    }
+    let qnum = if qmax < QNUM_MAX { qmax } else { QNUM_MAX };
     wr(base, R_QNUM, qnum as u32);
-    let desc_p = qphys; let drv_p = qphys + 128; let dev_p = qphys + 2048;
+    let desc_p = qphys;
+    let drv_p = qphys + AVAIL_OFF as u64;
+    let dev_p = qphys + USED_OFF as u64;
     wr(base, R_QDESC_LO, desc_p as u32); wr(base, R_QDESC_HI, (desc_p >> 32) as u32);
     wr(base, R_QDRV_LO, drv_p as u32);   wr(base, R_QDRV_HI, (drv_p >> 32) as u32);
     wr(base, R_QDEV_LO, dev_p as u32);   wr(base, R_QDEV_HI, (dev_p >> 32) as u32);
     wr(base, R_QREADY, 1);
-    wr(base, R_STATUS_M, S_ACK | S_DRIVER | S_FEATURES_OK | S_OK);
+    wr(base, R_STATUS, S_ACK | S_DRIVER | S_FEATURES_OK | S_OK);
 
-    // Ring layout inside the queue page: descs (16B*qnum) | avail | used.
     let desc = qva as *mut Desc;
-    let avail = (qva + 128) as *mut u16;
-    let _used = (qva + 2048) as *mut u16;
+    let avail = (qva + AVAIL_OFF) as *mut u16;
+    let used = (qva + USED_OFF) as *mut u16;
 
-    // Post all event buffers as device-writable descriptors.
+    // Post all event buffers as device-writable descriptors and publish them.
     for i in 0..qnum {
         unsafe {
             desc.add(i).write(Desc {
                 addr: evphys + (i * EVDESC) as u64,
                 len: EVDESC as u32,
-                flags: 2, // DESC_F_WRITE
+                flags: DESC_F_WRITE,
                 next: 0,
             });
-            avail.add(2 + i).write_volatile(i as u16); // avail.ring[i] = desc i
+            avail.add(2 + i).write_volatile(i as u16);
         }
     }
     unsafe {
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        avail.add(1).write_volatile(qnum as u16); // avail.idx = qnum
+        fence(Ordering::SeqCst);
+        avail.add(1).write_volatile(qnum as u16);
+        fence(Ordering::SeqCst);
     }
     wr(base, R_QNOTIFY, 0);
-    e::log(0xC0D0); // SETUP_OK: device configured, event queue posted
+    e::log(SETUP_OK);
 
-    // Bind the device IRQ (GSI passed in the config page) to our Notification, then
-    // BLOCK until the device raises an interrupt — fully event-driven input, the
-    // way an OS virtio-input driver works (no busy-polling).
-    let evpage = e::map_shared(rings);
-    let mut gsi_valid = false;
-    if let Some(cfg) = e::map_shared(cfgs) {
+    // Optional: report the device GSI binding (event-driven mode is a bonus; the
+    // poll loop below is the source of truth). We do NOT block on the IRQ.
+    if let Some(cfg) = cfgslot.and_then(e::map_shared) {
         let gsi = unsafe { core::ptr::read_volatile(cfg as *const u64) } as u8;
         if gsi != 0xff {
-            gsi_valid = e::irq_bind(notif_irq, gsi);
+            if let Some(slot) = e::find_cap_nth(e::CAP_NOTIFICATION, 0) {
+                let _ = e::irq_bind(slot, gsi);
+            }
         }
     }
-    e::log(if gsi_valid { 0xC0D1 } else { 0xC0D2 }); // IRQ bound / no IRQ
 
-    // Drain loop: wait for an interrupt notification, then read the used ring.
-    let used = (qva + 2048) as *mut u16;
-    let mut last_used = 0u16;
-    let mut got = 0u64;
-    let mut waits = 0u32;
-    while waits < 4 {
-        waits += 1;
-        // Poll the used ring FIRST (primary), so a broken/absent IRQ never blocks
-        // us from reading a device event. Only if nothing appears do we briefly
-        // wait on the IRQ notification (to yield the CPU), then poll again.
-        let mut poll = 0u32;
-        while poll < 20_000_000 {
-            let uu = unsafe { used.add(1).read_volatile() };
-            if uu != last_used { break; }
-            poll += 1;
-        }
-        if unsafe { used.add(1).read_volatile() } == last_used && gsi_valid {
-            let _ = e::wait_notify(notif_irq); // yield until IRQ (best-effort)
-        }
+    let evpage: Option<usize> = ringslot.and_then(e::map_shared);
+
+    // Persistence mode comes from the config page (offset 8): 1 = run forever as a
+    // desktop service; 0 = bounded drain then exit (the M29c boot test path, which
+    // must return control to the kernel). Absent config page => bounded.
+    let persistent = match cfgslot.and_then(e::map_shared) {
+        Some(cfg) => unsafe { core::ptr::read_volatile((cfg + 8) as *const u64) != 0 },
+        None => false,
+    };
+    let mut idle_rounds: u32 = 0;
+
+    // Drain loop. The used ring is the source of truth: read it, decode every
+    // delivered event, forward it, and re-post the consumed buffer. In persistent
+    // mode we sleep when idle and run forever; in bounded mode we exit after a
+    // short idle period so the boot test can continue.
+    let mut last_used: u16 = 0;
+    let mut total: u64 = 0;
+    loop {
         let u = unsafe { used.add(1).read_volatile() };
+        if u == last_used {
+            idle_rounds = idle_rounds.saturating_add(1);
+            if !persistent && idle_rounds > 200 {
+                break; // bounded test mode: nothing arrived, hand back to the kernel
+            }
+            // Nothing delivered yet: yield the CPU for a tick and re-check.
+            e::sleep(1);
+            continue;
+        }
+        idle_rounds = 0;
+        // used.ring[i] = { id: u32, len: u32 } at offset 4 + i*8.
+        let ring = (used as usize + 4) as *const u32;
         while last_used != u {
-            let slot = (last_used % qnum as u16) as usize;
-            let ring = (qva + 2048 + 4) as *const u32;
-            let _id = unsafe { ring.add(2 * slot).read_volatile() };
-            let elen = unsafe { ring.add(2 * slot + 1).read_volatile() };
+            let slot = (last_used as usize) % qnum;
+            let id = unsafe { ring.add(2 * slot).read_volatile() } as usize;
+            let len = unsafe { ring.add(2 * slot + 1).read_volatile() } as usize;
             last_used = last_used.wrapping_add(1);
-            if elen as usize >= EVDESC {
-                let p = (evva + slot * EVDESC) as *const u8;
+            if len >= 8 && id < qnum {
+                let p = (evva + id * EVDESC) as *const u8;
                 let etype = unsafe { u16::from_le_bytes([*p, *p.add(1)]) };
                 let ecode = unsafe { u16::from_le_bytes([*p.add(2), *p.add(3)]) };
                 let eval = unsafe { u32::from_le_bytes([*p.add(4), *p.add(5), *p.add(6), *p.add(7)]) };
-                if etype == EV_KEY || etype == EV_REL || etype == EV_ABS {
-                    got += 1;
-                    e::log(EVENT | ((etype as u64) << 16) | ((ecode as u64) << 32) | ((eval as u64 & 0xffff) << 48));
-                    // Publish to the shared event ring the compositor reads:
-                    // [0]=seq++ [8]=type [16]=code [24]=value
+                if etype != EV_SYN {
+                    total += 1;
+                    match etype {
+                        EV_KEY | EV_REL | EV_ABS => {
+                            e::log(EVENT | ((etype as u64) << 16) | ((ecode as u64) << 32)
+                                | (((eval as u64) & 0xffff) << 48));
+                        }
+                        _ => {}
+                    }
                     if let Some(ev) = evpage {
                         unsafe {
-                            let p = ev as *mut u64;
-                            let seq = core::ptr::read_volatile(p);
-                            core::ptr::write_volatile(p.add(1), etype as u64);
-                            core::ptr::write_volatile(p.add(2), ecode as u64);
-                            core::ptr::write_volatile(p.add(3), eval as u64);
-                            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-                            core::ptr::write_volatile(p, seq.wrapping_add(1)); // publish seq last
+                            let q = ev as *mut u64;
+                            let seq = core::ptr::read_volatile(q);
+                            core::ptr::write_volatile(q.add(1), etype as u64);
+                            core::ptr::write_volatile(q.add(2), ecode as u64);
+                            core::ptr::write_volatile(q.add(3), eval as u64);
+                            fence(Ordering::SeqCst);
+                            core::ptr::write_volatile(q, seq.wrapping_add(1)); // publish seq last
                         }
-                        e::notify_bits(notif_sig, 1);
+                        if let Some(ns) = notif_sig {
+                            e::notify_bits(ns, 1);
+                        }
                     }
                 }
-                unsafe {
-                    avail.add(2 + ((last_used as usize) % qnum)).write_volatile(slot as u16);
-                    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-                    avail.add(1).write_volatile(avail.add(1).read_volatile().wrapping_add(1));
-                }
-                wr(base, R_QNOTIFY, 0);
+            }
+            // Re-post the consumed descriptor (the device owns it again).
+            unsafe {
+                let aidx = avail.add(1).read_volatile();
+                avail.add(2 + (aidx as usize % qnum)).write_volatile(id as u16);
+                fence(Ordering::SeqCst);
+                avail.add(1).write_volatile(aidx.wrapping_add(1));
+                fence(Ordering::SeqCst);
             }
         }
+        wr(base, R_QNOTIFY, 0);
+        // Ack any interrupt that fired (harmless; we polled the ring anyway).
         let isr = rd(base, R_ISTATUS);
-        wr(base, R_IACK, isr);
-        if got > 0 {
-            break;
+        if isr != 0 {
+            wr(base, R_IACK, isr);
         }
+        let _ = total;
     }
-
-    if got > 0 {
-        e::log(INPUT_READY | (got << 16));
+    // Bounded (test) mode exit. In persistent mode the loop above never returns.
+    if total >= 1 {
+        e::log(0xC0FF | (total.min(0xffff) << 16)); // INPUT_READY with the event count
     } else {
-        e::log(0xC0FE); // no event seen (no input device activity) — not a failure
+        e::log(NO_EVENT);
     }
     e::exit(0);
 }

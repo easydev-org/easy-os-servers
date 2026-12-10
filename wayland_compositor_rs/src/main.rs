@@ -14,7 +14,6 @@
 use libeasyrt as e;
 use wayland::compositor::Framebuffer;
 use wayland::session::{OutEvent, Session};
-use wayland::transport::{serve_step, ServeStep, Transport};
 
 // Capability layout granted by the kernel:
 //   EP 100      client connection (RECV)
@@ -32,31 +31,6 @@ const FB_H: i32 = 1080;
 const UP: u64 = 0xA000;
 const COMMITTED: u64 = 0xA001;
 const ERR: u64 = 0xA0FF;
-
-/// easyos transport: each IPC message carries up to 8 u64 words (64 bytes) of the
-/// client's wire stream. `read` blocks on the connection endpoint and flattens
-/// the words into bytes for the generic serve loop.
-struct EasyTransport;
-
-impl Transport for EasyTransport {
-    fn read(&mut self, buf: &mut [u8]) -> usize {
-        let mut words = [0u64; 8];
-        let n = e::recvv(CLIENT_EP, &mut words);
-        if n == 0 {
-            return 0; // connection closed
-        }
-        let mut len = 0usize;
-        for w in &words[..n] {
-            for b in w.to_ne_bytes() {
-                if len < buf.len() {
-                    buf[len] = b;
-                    len += 1;
-                }
-            }
-        }
-        len
-    }
-}
 
 #[allow(unsafe_code)]
 #[no_mangle]
@@ -79,7 +53,6 @@ pub extern "C" fn _start() -> ! {
     // Stand-in for the client's wl_shm buffer contents: a gradient. A full impl
     // would read these bytes from the client's mapped shm region capability.
     sess.paint_test_pattern(FB_W as usize, FB_H as usize);
-    let mut t = EasyTransport;
     let mut acc = [0u8; 256];
     let mut acc_len = 0usize;
     let mut on_event = |ev: &OutEvent| match ev {
@@ -91,54 +64,84 @@ pub extern "C" fn _start() -> ! {
         }
         OutEvent::ProtocolError => e::log(ERR),
     };
-    // Phase 1: serve the client until it disconnects (bring-up + first frames).
-    loop {
-        match serve_step(&mut t, &mut acc, &mut acc_len, &mut sess, &mut on_event) {
-            ServeStep::Closed => break,
-            _ => {}
-        }
-    }
-
-    // Phase 2: live input loop. Block until the input driver signals an event,
-    // read it from the shared ring, drive the session (click/move/key), re-render
-    // and hand the new frame to the GPU. Fully event-driven.
+    // Unified serve loop: multiplex the client connection (Wayland wire frames) and
+    // device input (shared event ring) in one non-blocking loop. The client may
+    // disconnect (Closed) at any time; we keep running as a persistent desktop
+    // service, draining input events as they arrive. No phase blocks forever on a
+    // dead client endpoint.
     let evslot = e::find_cap_kind(e::CAP_SHAREDPAGE);
     let ev = match evslot.and_then(|s| e::map_shared(s)) { Some(p) => p, None => e::exit(0) };
     let mut last_seq = unsafe { core::ptr::read_volatile(ev as *const u64) };
+    let in_notif = e::find_cap_nth(e::CAP_NOTIFICATION, 0).unwrap_or(INPUT_NOTIF_SLOT);
+    let mut client_open = true;
     loop {
-        let in_notif = e::find_cap_nth(e::CAP_NOTIFICATION, 0).unwrap_or(INPUT_NOTIF_SLOT);
-        let _bits = e::wait_notify(in_notif);
+        let mut did_work = false;
+
+        // (1) Service the client, if still connected: non-blocking receive of up to
+        // 8 words of the wire stream, then decode any complete frames.
+        if client_open {
+            let mut words = [0u64; 8];
+            let n = e::recvv_nb(CLIENT_EP, &mut words);
+            if n == 0 {
+                // No client message pending this instant. If the client has gone
+                // away we will simply never see more; keep serving input below.
+            } else {
+                did_work = true;
+                for w in &words[..n] {
+                    for b in w.to_ne_bytes() {
+                        if acc_len < acc.len() {
+                            acc[acc_len] = b;
+                            acc_len += 1;
+                        }
+                    }
+                }
+                let _ = wayland::transport::process_bytes(&mut acc, &mut acc_len, &mut sess, &mut on_event);
+            }
+        }
+
+        // (2) Drain any device input events published to the shared ring.
         let p = ev as *const u64;
         let seq = unsafe { core::ptr::read_volatile(p) };
-        if seq == last_seq {
-            continue;
-        }
-        last_seq = seq;
-        let etype = unsafe { core::ptr::read_volatile(p.add(1)) };
-        let ecode = unsafe { core::ptr::read_volatile(p.add(2)) };
-        let eval = unsafe { core::ptr::read_volatile(p.add(3)) };
-        // Linux input: EV_KEY=1 (btn high=press), EV_REL=2, EV_ABS=3 (x=0,y=1)
-        match etype {
-            1 => {
-                // button press (BTN_LEFT=0x110, or any key) -> click at pointer
-                if ecode == 0x110 && eval == 1 {
-                    let (px, py) = sess.pointer_pos();
-                    let hit = sess.pointer_click(px, py);
-                    e::log(0xA100 | (hit.unwrap_or(0) as u64 & 0xffff));
-                } else {
-                    sess.keyboard_key(ecode as u32, eval != 0);
+        if seq != last_seq {
+            did_work = true;
+            last_seq = seq;
+            let etype = unsafe { core::ptr::read_volatile(p.add(1)) };
+            let ecode = unsafe { core::ptr::read_volatile(p.add(2)) };
+            let eval = unsafe { core::ptr::read_volatile(p.add(3)) };
+            // Linux input: EV_KEY=1 (btn high=press), EV_REL=2, EV_ABS=3 (x=0,y=1)
+            match etype {
+                1 => {
+                    if ecode == 0x110 && eval == 1 {
+                        let (px, py) = sess.pointer_pos();
+                        let hit = sess.pointer_click(px, py);
+                        e::log(0xA100 | (hit.unwrap_or(0) as u64 & 0xffff));
+                    } else {
+                        sess.keyboard_key(ecode as u32, eval != 0);
+                    }
                 }
+                2 | 3 => {
+                    let (cx, cy) = sess.pointer_pos();
+                    let (nx, ny) = if ecode == 0 { (eval as i32, cy >> 8) } else { (cx >> 8, eval as i32) };
+                    sess.pointer_motion(nx << 8, ny << 8);
+                    e::log(0xA101 | ((nx as u64 & 0xffff) << 16));
+                }
+                _ => {}
             }
-            2 | 3 => {
-                // relative/absolute pointer movement (accumulate)
-                let (cx, cy) = sess.pointer_pos();
-                let (nx, ny) = if ecode == 0 { (eval as i32, cy >> 8) } else { (cx >> 8, eval as i32) };
-                sess.pointer_motion(nx << 8, ny << 8);
-            }
-            _ => {}
+            // Re-render and present the new frame to the GPU.
+            let _h = sess.render_frame();
+            e::notify_bits(e::find_cap_nth(e::CAP_NOTIFICATION, 1).unwrap_or(FB_NOTIF_SLOT), 1);
         }
-        // Re-render and present the new frame to the GPU.
-        let _h = sess.render_frame();
-        e::notify_bits(e::find_cap_nth(e::CAP_NOTIFICATION, 1).unwrap_or(FB_NOTIF_SLOT), 1);
+
+        // (3) Nothing to do: block on the input notification (wakes on a real event),
+        // with a short sleep as a safety net so client-only traffic also progresses.
+        if !did_work {
+            if client_open {
+                // Yield briefly so a pending client send can rendezvous, then retry.
+                e::sleep(1);
+            } else {
+                // No client; wait for the next input event interrupt/notification.
+                let _ = e::wait_notify(in_notif);
+            }
+        }
     }
 }
