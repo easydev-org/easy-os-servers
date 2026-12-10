@@ -123,10 +123,10 @@ pub extern "C" fn _start() -> ! {
     // Linux-usable RAM (1 MiB..128 MiB) is free for the decompressor's in-place
     // relocation of the compressed input above the 72 MiB output. (64 PTs = 256 KiB
     // fit in 0x10000..0x50000, clear of guest page tables at 0x4000-0x9000.)
-    const EPT_PML4: usize = 0x7F00000;
-    const EPT_PDPT: usize = 0x7F01000;
-    const EPT_PD:   usize = 0x7F02000;
-    const EPT_PT:   usize = 0x7F03000;
+    const EPT_PML4: usize = 0x0FF00000;
+    const EPT_PDPT: usize = 0x0FF01000;
+    const EPT_PD:   usize = 0x0FF02000;
+    const EPT_PT:   usize = 0x0FF03000;
     const G_PML4:   usize = 0x4000;
     const G_PDPT:   usize = 0x5000;
     const G_PD:     usize = 0x6000;
@@ -141,11 +141,11 @@ pub extern "C" fn _start() -> ! {
         // so the PD needs 8 entries -> 8 PTs to span 16 MiB. PTs are 8 consecutive
         // pages at EPT_PT.. (the guest is 32-bit PG=0 here, so guest page tables
         // aren't used and this region space is free). ---
-        const REGION_PAGES: usize = 32768; // 128 MiB guest RAM
+        const REGION_PAGES: usize = 65536; // 256 MiB guest RAM
         wr(rgn_va + EPT_PML4, (rgn_pa + EPT_PDPT as u64) | EPT_R | EPT_W | EPT_X);
         wr(rgn_va + EPT_PDPT, (rgn_pa + EPT_PD as u64) | EPT_R | EPT_W | EPT_X);
         let pt_base_off = EPT_PT; // 0x3000
-        for pdi in 0..64usize {
+        for pdi in 0..128usize {
             let pt_off = pt_base_off + pdi * 0x1000;
             wr(rgn_va + EPT_PD + pdi * 8, (rgn_pa + pt_off as u64) | EPT_R | EPT_W | EPT_X);
         }
@@ -164,7 +164,7 @@ pub extern "C" fn _start() -> ! {
             let pml4i = ((scratch_gpa >> 39) & 0x1ff) as usize; // 0
             let pdpti = ((scratch_gpa >> 30) & 0x1ff) as usize; // 2
             // Reuse EPT_PD entry 2 (currently 0) -> point to an extra PT we carve at EPT_PT+0x10000
-            let extra_pt = 0x7F20000usize; // a free page in top area
+            let extra_pt = 0x0FF20000usize; // a free page in top area
             wr(rgn_va + EPT_PD + pdpti * 8, (rgn_pa + extra_pt as u64) | EPT_R | EPT_W | EPT_X);
             let _ = pml4i;
             for i in 0..512usize {
@@ -338,7 +338,7 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, 0x6818, 0); // IDTR base
     ok &= e::vcpu_vmwrite(slot, 0x4812, 0xFFFF); // GUEST_IDTR_LIMIT
     // Guest RIP = GPA 0x8000 (identity via guest PT + EPT).
-    ok &= e::vcpu_vmwrite(slot, GUEST_RIP, 0x100000); // entry: staged bzImage protected-mode code
+    ok &= e::vcpu_vmwrite(slot, GUEST_RIP, 0x6000000); // entry: staged bzImage protected-mode code
 
     if !ok {
         e::log(FAIL | (3 << 16));
