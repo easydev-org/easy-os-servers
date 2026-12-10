@@ -217,6 +217,14 @@ pub extern "C" fn _start() -> ! {
         Some(cfg) => unsafe { core::ptr::read_volatile((cfg + 8) as *const u64) != 0 },
         None => false,
     };
+    // This device's slot index in the shared multi-device input ring (cfg+16).
+    // Each driver owns one 64-byte slot: [seq, type, code, value, ...]. Single
+    // writer per slot => no cross-process race; the compositor scans all slots.
+    let ring_slot = match cfgslot.and_then(e::map_shared) {
+        Some(cfg) => (unsafe { core::ptr::read_volatile((cfg + 16) as *const u64) }) as usize,
+        None => 0,
+    };
+    let ring_base = evpage.map(|ev| ev + ring_slot * 64);
     let mut idle_rounds: u32 = 0;
 
     // Drain loop. The used ring is the source of truth: read it, decode every
@@ -258,7 +266,7 @@ pub extern "C" fn _start() -> ! {
                         }
                         _ => {}
                     }
-                    if let Some(ev) = evpage {
+                    if let Some(ev) = ring_base {
                         unsafe {
                             let q = ev as *mut u64;
                             let seq = core::ptr::read_volatile(q);

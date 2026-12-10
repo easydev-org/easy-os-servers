@@ -71,7 +71,14 @@ pub extern "C" fn _start() -> ! {
     // dead client endpoint.
     let evslot = e::find_cap_kind(e::CAP_SHAREDPAGE);
     let ev = match evslot.and_then(|s| e::map_shared(s)) { Some(p) => p, None => e::exit(0) };
-    let mut last_seq = unsafe { core::ptr::read_volatile(ev as *const u64) };
+    // Multi-device input ring: up to MAX_INPUT_DEV slots of 64 bytes each. Each
+    // device driver (keyboard, tablet, …) owns one slot (single writer); we scan
+    // them all and react to whichever advanced its seq.
+    const MAX_INPUT_DEV: usize = 8;
+    let mut last_seq = [0u64; MAX_INPUT_DEV];
+    for i in 0..MAX_INPUT_DEV {
+        last_seq[i] = unsafe { core::ptr::read_volatile((ev + i * 64) as *const u64) };
+    }
     let in_notif = e::find_cap_nth(e::CAP_NOTIFICATION, 0).unwrap_or(INPUT_NOTIF_SLOT);
     let mut client_open = true;
     loop {
@@ -99,15 +106,25 @@ pub extern "C" fn _start() -> ! {
             }
         }
 
-        // (2) Drain any device input events published to the shared ring.
-        let p = ev as *const u64;
-        let seq = unsafe { core::ptr::read_volatile(p) };
-        if seq != last_seq {
+        // (2) Drain any device input events published to the shared ring. Each
+        // device driver owns a 64-byte slot; react to any slot whose seq advanced.
+        let mut ev_ready: Option<(u64, u64, u32)> = None;
+        for i in 0..MAX_INPUT_DEV {
+            let p = (ev + i * 64) as *const u64;
+            let seq = unsafe { core::ptr::read_volatile(p) };
+            if seq != last_seq[i] {
+                last_seq[i] = seq;
+                let etype = unsafe { core::ptr::read_volatile(p.add(1)) };
+                let ecode = unsafe { core::ptr::read_volatile(p.add(2)) };
+                let eval = unsafe { core::ptr::read_volatile(p.add(3)) };
+                if etype != 0 {
+                    ev_ready = Some((etype, ecode, eval as u32));
+                    break;
+                }
+            }
+        }
+        if let Some((etype, ecode, eval)) = ev_ready {
             did_work = true;
-            last_seq = seq;
-            let etype = unsafe { core::ptr::read_volatile(p.add(1)) };
-            let ecode = unsafe { core::ptr::read_volatile(p.add(2)) };
-            let eval = unsafe { core::ptr::read_volatile(p.add(3)) };
             // Linux input: EV_KEY=1 (btn high=press), EV_REL=2, EV_ABS=3 (x=0,y=1)
             match etype {
                 1 => {
