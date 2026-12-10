@@ -233,7 +233,7 @@ pub extern "C" fn _start() -> ! {
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
     let pin = (ctl(1 << 0, pin_msr) | must_be_set(pin_msr)) & may_be_set(pin_msr);
     let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
-    let ent = ctl(1 << 15, entry_msr);                  // load IA-32_EFER
+    let ent = ctl(1 << 15, entry_msr); // load EFER
 
     let mut ok = true;
     ok &= e::vcpu_vmwrite(slot, CTL_PIN, pin as u64);
@@ -247,7 +247,7 @@ pub extern "C" fn _start() -> ! {
 
     // Guest 64-bit long mode, flat segments.
     let ar_data: u64 = 0xC093;
-    let ar_code: u64 = 0xC09B; // P|S|code|D|G : 32-bit code
+    let ar_code: u64 = 0xC09B; // 32-bit code D
     ok &= e::vcpu_vmwrite(slot, GUEST_CS_LIMIT, 0xFFFF_FFFF);
     ok &= e::vcpu_vmwrite(slot, GUEST_DS_LIMIT, 0xFFFF_FFFF);
     ok &= e::vcpu_vmwrite(slot, GUEST_ES_LIMIT, 0xFFFF_FFFF);
@@ -304,7 +304,7 @@ pub extern "C" fn _start() -> ! {
     // CR0 = PE(bit0) | NE(bit5) | PG(bit31). NE is REQUIRED by VMX (guest CR0.NE
     // must be 1) — omitting it is "invalid guest state" -> reason 33. The inner
     // working KVM reports CR0=0x80000021 (note bit5). 0x21 low bits = PE|NE.
-    let cr0v = 0x0000_0021u64; // PE|NE, PG=0 (32-bit protected)
+    let cr0v = 0x0000_0021u64; // PE|NE, PG=0
     ok &= e::vcpu_vmwrite(slot, GUEST_CR0, cr0v);
     ok &= e::vcpu_vmwrite(slot, CTL_CR0_MASK, 0);
     ok &= e::vcpu_vmwrite(slot, CTL_CR0_SHADOW, 0);
@@ -330,7 +330,7 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, 0x4004, exc_bitmap as u64); // CTL_EXCEPTION_BITMAP
     // EFER: LME=1 and LMA=1. With the "IA-32e mode guest" entry control set, the
     // guest-state EFER.LMA must be 1 (SDM 26.3.1.4) — LMA=0 is invalid guest state.
-    ok &= e::vcpu_vmwrite(slot, 0x2806, 0); // EFER: 0 (not long mode)
+    ok &= e::vcpu_vmwrite(slot, 0x2806, 0); // EFER: 0
     // GUEST_IA32_PAT: the architectural default. KVM always sets this; leaving it 0
     // is an invalid PAT value and can fail VM-entry when PAT is loaded/used.
     ok &= e::vcpu_vmwrite(slot, 0x2804, 0x0007_0406_0007_0406);
@@ -344,7 +344,7 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, 0x6818, 0); // IDTR base
     ok &= e::vcpu_vmwrite(slot, 0x4812, 0xFFFF); // GUEST_IDTR_LIMIT
     // Guest RIP = GPA 0x8000 (identity via guest PT + EPT).
-    ok &= e::vcpu_vmwrite(slot, GUEST_RIP, 0x100000); // entry: staged bzImage protected-mode code
+    ok &= e::vcpu_vmwrite(slot, GUEST_RIP, 0x100000); // bzImage pm entry
 
     if !ok {
         e::log(FAIL | (3 << 16));
