@@ -171,9 +171,14 @@ pub extern "C" fn _start() -> ! {
         // Demonstrates the guest establishing its own runtime environment and using
         // function calls — the shape a real kernel entry uses. ---
         const KERNEL_ENTRY: u32 = 0x100000;
-        let code = [0xC7,0x05,0x00,0x00,0xC0,0x03,0x78,0x56,0x34,0x12,0x66,0xBA,0xF8,0x03,0xB0,0x36,0xEE,0xF4];
-        for (i, b) in code.iter().enumerate() {
-            core::ptr::write_volatile((rgn_va + KERNEL_ENTRY as usize + i) as *mut u8, *b);
+        // If the kernel staged a Linux bzImage (its codestart begins with 0xFC =
+        // CLD, the Linux decompressor), do NOT overwrite it with the test payload.
+        let staged_first = unsafe { core::ptr::read_volatile((rgn_va + KERNEL_ENTRY as usize) as *const u8) };
+        if staged_first != 0xFC {
+            let code = [0xC7,0x05,0x00,0x00,0xC0,0x03,0x78,0x56,0x34,0x12,0x66,0xBA,0xF8,0x03,0xB0,0x36,0xEE,0xF4];
+            for (i, b) in code.iter().enumerate() {
+                core::ptr::write_volatile((rgn_va + KERNEL_ENTRY as usize + i) as *mut u8, *b);
+            }
         }
         // VMM-provided input region: count=10 at 0xA000, data 10,20,...,100 at 0xA008..
         core::ptr::write_volatile((rgn_va + 0xA000) as *mut u32, 10);
@@ -310,21 +315,30 @@ pub extern "C" fn _start() -> ! {
     e::log(0xDE20); // all mechanism writes done from ring 3
     // Linux boot protocol: ESI must point at boot_params (zero page) at entry.
     e::vcpu_setesi(slot, 0x90000);
+    // DIAG: verify staged bytes at GPA 0x100000 (expect 0xa68dfafc = fc fa 8d a6).
+    let b0 = unsafe { core::ptr::read_volatile((rgn_va + 0x100000) as *const u32) };
+    e::log(0xDEA0u64 | (((b0 as u64) & 0xffff) << 16));
+    e::log(0xDEA1u64 | ((((b0 as u64) >> 16) & 0xffff) << 16));
 
     // Run many exits: Linux's early boot does serial OUTs (forwarded to host by KVM
     // when IO-exiting is off) and other I/O. Keep resuming until it HLTs/parks.
     let mut n = 0u32;
-    for _ in 0..20000 {
+    for _ in 0..3000 {
         let reason = e::vcpu_run(slot);
         n += 1;
         let grip = e::vcpu_vmread(slot, 0x681e);
+        let grsp = e::vcpu_vmread(slot, 0x681c); // GUEST_RSP
+        let full = e::vcpu_exitinfo(slot, 0);
         e::log(0xDE60u64 | (((reason & 0xffff) & 0xff) << 16));
         e::log(0xDE61u64 | ((grip & 0xffff) << 16));
         e::log(0xDE62u64 | (((grip >> 16) & 0xffff) << 16));
+        e::log(0xDE63u64 | ((grsp & 0xffff) << 16));      // rsp lo
+        e::log(0xDE64u64 | (((grsp >> 16) & 0xffff) << 16)); // rsp hi
+        e::log(0xDE65u64 | ((full & 0xffff) << 16));      // full reason
         if reason == u64::MAX { break; }
         if reason == 12 { break; } // HLT
         // Advance RIP past the faulting instruction for non-HLT exits so we progress.
-        if reason == 30 || reason == 10 {
+        if reason == 30 {
             let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 1 } else { l } };
             e::vcpu_vmwrite(slot, 0x681e, grip + ilen);
         }
