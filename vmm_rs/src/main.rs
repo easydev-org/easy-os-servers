@@ -343,10 +343,6 @@ pub extern "C" fn _start() -> ! {
     e::log(0xDE20); // all mechanism writes done from ring 3
     // Linux boot protocol: ESI must point at boot_params (zero page) at entry.
     e::vcpu_setesi(slot, 0x90000);
-    // DIAG: verify staged bytes at GPA 0x100000 (expect 0xa68dfafc = fc fa 8d a6).
-    let b0 = unsafe { core::ptr::read_volatile((rgn_va + 0x100000) as *const u32) };
-    e::log(0xDEA0u64 | (((b0 as u64) & 0xffff) << 16));
-    e::log(0xDEA1u64 | ((((b0 as u64) >> 16) & 0xffff) << 16));
 
     // ---- Exit-dispatch loop: ALL policy lives here (NOVA-style). The kernel only
     // entered the guest, captured GPRs + exit reason + qual, and returned. We read
@@ -423,8 +419,29 @@ pub extern "C" fn _start() -> ! {
                 let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 3 } else { l } };
                 e::vcpu_vmwrite(slot, 0x681e, rip + ilen);
             }
-            12 => { // HLT: guest idle or halted. Record and stop resuming.
+            12 => { // HLT
                 e::log(0xDE90u64 | (((n as u64) & 0xffff) << 16));
+                // Dump 40 bytes AT rip (the instruction after hlt) + guest RSP/RBP
+                // to identify the halt/panic site.
+                for i in 0..10usize {
+                    let w = unsafe { core::ptr::read_volatile((rgn_va + rip as usize + i*4) as *const u32) };
+                    e::log((0xDC00u64 + i as u64) | ((w as u64 & 0xffff) << 16));
+                    e::log((0xDC20u64 + i as u64) | (((w as u64 >> 16) & 0xffff) << 16));
+                }
+                let rsp = e::vcpu_vmread(slot, 0x681c);
+                e::log(0xDC40u64 | ((rip & 0xffff) << 16));
+                e::log(0xDC41u64 | (((rip >> 16) & 0xffff) << 16));
+                e::log(0xDC42u64 | (((rip >> 32) & 0xffff) << 16));
+                e::log(0xDC43u64 | ((rsp & 0xffff) << 16));
+                e::log(0xDC44u64 | (((rsp >> 16) & 0xffff) << 16));
+                // Stack walk: dump 12 qwords at RSP (return addrs / panic args).
+                for i in 0..12usize {
+                    let w = unsafe { core::ptr::read_volatile((rgn_va + rsp as usize + i*8) as *const u64) };
+                    e::log((0xDF00u64 + i as u64) | ((w & 0xffff) << 16));
+                    e::log((0xDF20u64 + i as u64) | (((w >> 16) & 0xffff) << 16));
+                    e::log((0xDF40u64 + i as u64) | (((w >> 32) & 0xffff) << 16));
+                    e::log((0xDF60u64 + i as u64) | (((w >> 48) & 0xffff) << 16));
+                }
                 hlt = true;
                 break;
             }
