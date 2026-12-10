@@ -340,9 +340,12 @@ pub extern "C" fn _start() -> ! {
             e::log(0xDEA2u64 | ((e::vcpu_exitinfo(slot, 6) & 0xffff) << 16)); // rax lo
             e::log(0xDEA3u64 | (((e::vcpu_exitinfo(slot, 6) >> 16) & 0xffff) << 16));
             e::log(0xDEA4u64 | ((e::vcpu_exitinfo(slot, 9) & 0xffff) << 16)); // rcx lo
+            e::log(0xDEA5u64 | ((e::vcpu_exitinfo(slot, 11) & 0xffff) << 16)); // guest RSI lo16 (probe 0xDEADBEEF)
+            e::log(0xDEA6u64 | ((e::vcpu_exitinfo(slot, 12) & 0xffff) << 16)); // guest RDI lo16 (probe 0xCAFEBABE)
+            e::log(0xDEA7u64 | ((e::vcpu_exitinfo(slot, 13) & 0xffff) << 16)); // guest RBP lo16 (probe 0x12345678)
         }
         if reason == u64::MAX { break; }
-        if reason == 12 { break; } // HLT
+        if reason == 12 || reason == 2 { break; } // HLT / triple fault
         // Advance RIP past the faulting instruction for non-HLT exits so we progress.
         if reason == 30 {
             let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 1 } else { l } };
