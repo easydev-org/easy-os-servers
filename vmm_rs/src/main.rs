@@ -335,6 +335,12 @@ pub extern "C" fn _start() -> ! {
         e::log(0xDE63u64 | ((grsp & 0xffff) << 16));      // rsp lo
         e::log(0xDE64u64 | (((grsp >> 16) & 0xffff) << 16)); // rsp hi
         e::log(0xDE65u64 | ((full & 0xffff) << 16));      // full reason
+        if reason == 10 && n <= 1 {
+            // CPUID exit: log guest RAX/RCX (leaf inputs) once to see if readable.
+            e::log(0xDEA2u64 | ((e::vcpu_exitinfo(slot, 6) & 0xffff) << 16)); // rax lo
+            e::log(0xDEA3u64 | (((e::vcpu_exitinfo(slot, 6) >> 16) & 0xffff) << 16));
+            e::log(0xDEA4u64 | ((e::vcpu_exitinfo(slot, 9) & 0xffff) << 16)); // rcx lo
+        }
         if reason == u64::MAX { break; }
         if reason == 12 { break; } // HLT
         // Advance RIP past the faulting instruction for non-HLT exits so we progress.
