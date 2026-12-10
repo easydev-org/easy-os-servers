@@ -159,8 +159,8 @@ pub extern "C" fn _start() -> ! {
     let entry_msr = e::vcpu_capmsr(slot, 0x490);
     let sec_msr = e::vcpu_capmsr(slot, 0x48b);
 
-    // Execution controls WITH EPT (modern KVM shape). HLT exiting + ext-int
-    // exiting, 64-bit host & guest, save/load EFER.
+    // Execution controls WITHOUT EPT (nested KVM shadow-pages). HLT exiting +
+    // ext-int exiting, 64-bit host & guest.
     let mut pri = ctl((1 << 31) | (1 << 24), pri_msr); // 2nd controls + HLT exit
     let sec = ctl(1 << 1, sec_msr);                     // enable EPT
     let sec = (sec | must_be_set(sec_msr)) & may_be_set(sec_msr);
@@ -240,7 +240,7 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, GUEST_CR4, cr4v);
     ok &= e::vcpu_vmwrite(slot, CTL_CR4_MASK, 0);
     // Guest CR3 = guest PML4 GPA (0x4000); EPT translates it to rgn_pa+0x4000.
-    ok &= e::vcpu_vmwrite(slot, GUEST_CR3, G_PML4 as u64);
+    ok &= e::vcpu_vmwrite(slot, GUEST_CR3, G_PML4 as u64); // guest PML4 GPA (EPT translates)
     // EFER: LME=1 and LMA=1. With the "IA-32e mode guest" entry control set, the
     // guest-state EFER.LMA must be 1 (SDM 26.3.1.4) — LMA=0 is invalid guest state.
     ok &= e::vcpu_vmwrite(slot, 0x2806, (1 << 8) | (1 << 10)); // EFER: LME | LMA
