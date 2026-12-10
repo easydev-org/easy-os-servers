@@ -536,6 +536,15 @@ pub extern "C" fn _start() -> ! {
                 e::log(0xE016u64 | (((w >> 48) & 0xffff) << 16));
                 let gla = e::vcpu_vmread(slot, 0x640a);
                 e::log(0xE01Bu64 | ((gla & 0xffff) << 16)); e::log(0xE01C | (((gla>>16)&0xffff)<<16)); e::log(0xE01D | (((gla>>32)&0xffff)<<16));
+                // dump GP regs (clean unique tags E060+)
+                for (i,idx) in [0u64,3,1,2,6,7,5,8].iter().enumerate() {
+                    let gv = e::vcpu_getgpr(slot, *idx);
+                    let base = 0xE060u64 + (i as u64)*4;
+                    e::log(base | ((gv & 0xffff) << 16));
+                    e::log(base+1 | (((gv>>16)&0xffff)<<16));
+                    e::log(base+2 | (((gv>>32)&0xffff)<<16));
+                    e::log(base+3 | (((gv>>48)&0xffff)<<16));
+                }
                 e::log(0xE017u64 | (((ridx as u64) & 0xffff) << 16));
                 // dump last 24 rips (ring[ridx-24..ridx])
                 for k in 0..24usize {
