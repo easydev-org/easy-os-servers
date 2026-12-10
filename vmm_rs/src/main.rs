@@ -157,21 +157,6 @@ pub extern "C" fn _start() -> ! {
             let pt_off = pt_base_off + pdi * 0x1000;
             wr(rgn_va + pt_off + pti * 8, hpa | EPT_R | EPT_W | EPT_X);
         }
-        // PROBE: alias guest-physical 0x80000000..+2MiB to our EPT PT page as scratch,
-        // so an early-kernel store to ~2GB doesn't EPT-fault (diagnostic).
-        {
-            let scratch_gpa = 0x8000_0000u64; // 2 GiB
-            let pml4i = ((scratch_gpa >> 39) & 0x1ff) as usize; // 0
-            let pdpti = ((scratch_gpa >> 30) & 0x1ff) as usize; // 2
-            // Reuse EPT_PD entry 2 (currently 0) -> point to an extra PT we carve at EPT_PT+0x10000
-            let extra_pt = 0x0FF20000usize; // a free page in top area
-            wr(rgn_va + EPT_PD + pdpti * 8, (rgn_pa + extra_pt as u64) | EPT_R | EPT_W | EPT_X);
-            let _ = pml4i;
-            for i in 0..512usize {
-                let hpa = rgn_pa + EPT_PML4 as u64; // alias to EPT page (writable scratch)
-                wr(rgn_va + extra_pt + i*8, hpa | EPT_R | EPT_W | EPT_X);
-            }
-        }
         // Guest page tables live in the same region and are addressed by GPA =
         // region offset (they are within [0, 256KiB), covered by the EPT above).
 
@@ -205,7 +190,12 @@ pub extern "C" fn _start() -> ! {
         // which computes sum 1..100 = 5050, stores it at 0x9000, then CPUID-exits.
         // Demonstrates the guest establishing its own runtime environment and using
         // function calls — the shape a real kernel entry uses. ---
-const KERNEL_ENTRY: u32 = 0x100000;
+{
+            // pushf;push 0;popf;mov eax,0;cpuid;hlt  (no call) — entered at HIGH-HALF VA
+            let probe = [0x9C,0x6A,0x00,0x9D,0xB8,0,0,0,0,0x0F,0xA2,0xF4];
+            for (i,b) in probe.iter().enumerate() { core::ptr::write_volatile((rgn_va + G_CODE + i) as *mut u8, *b); }
+        }
+        const KERNEL_ENTRY: u32 = 0x100000;
         // If the kernel staged a Linux bzImage (its codestart begins with 0xFC =
         // CLD, the Linux decompressor), do NOT overwrite it with the test payload.
         let staged_first = unsafe { core::ptr::read_volatile((rgn_va + KERNEL_ENTRY as usize) as *const u8) };
@@ -368,8 +358,11 @@ const KERNEL_ENTRY: u32 = 0x100000;
     // GPR indices (Intel order used by the get/set syscalls):
     const RAX: u64 = 0; const RCX: u64 = 1; const RDX: u64 = 2; const RBX: u64 = 3;
     let mut n = 0u32;
+    let mut ring = [0u64; 512];
+    let mut ridx = 0usize;
+    let mut rdi_done = 0u64;
     let mut hlt = false;
-    for _ in 0..6000 {
+    for _ in 0..300000 {
         let reason = e::vcpu_run(slot);
         n += 1;
         e::log(0xDE70u64 | (((reason & 0xffff) as u64) << 16)); // raw reason each iter
@@ -485,65 +478,75 @@ const KERNEL_ENTRY: u32 = 0x100000;
                 break;
             }
             0 => {
-                let info = e::vcpu_vmread(slot, 0x4404);   // VM-exit interruption info (vector)
-                let errc = e::vcpu_vmread(slot, 0x4406);    // error code (PF error bits)
-                let erip = e::vcpu_vmread(slot, 0x681e);
-                let gla = e::vcpu_vmread(slot, 0x640a);     // guest linear address
-                let cr3 = e::vcpu_vmread(slot, 0x6802) & !0xfffu64;
-                e::log(0xDE92u64 | (((info & 0xff) as u64) << 16));
-                let rsp = e::vcpu_vmread(slot, 0x681c);
-                let cr0 = e::vcpu_vmread(slot, 0x6800);
-                let cr4 = e::vcpu_vmread(slot, 0x6804);
-                let efer = e::vcpu_vmread(slot, 0x2806);
+                let info = e::vcpu_vmread(slot, 0x4404);
+                let errc = e::vcpu_vmread(slot, 0x4406);
+                let rip  = e::vcpu_vmread(slot, 0x681e);
+                let rsp  = e::vcpu_vmread(slot, 0x681c);
+                let cr3  = e::vcpu_vmread(slot, 0x6802);
+                let cr0  = e::vcpu_vmread(slot, 0x6800);
                 let csar = e::vcpu_vmread(slot, 0x4816);
-                let rip64 = e::vcpu_vmread(slot, 0x681e);
-                e::log(0xDEB0u64 | ((rsp & 0xffff) << 16)); e::log(0xDEB1 | (((rsp>>16)&0xffff)<<16)); e::log(0xDEB2 | (((rsp>>32)&0xffff)<<16));
-                e::log(0xDEB3u64 | ((cr0 & 0xffff) << 16));
-                e::log(0xDEB4u64 | ((cr4 & 0xffff) << 16));
-                e::log(0xDEB5u64 | ((efer & 0xffff) << 16));
-                e::log(0xDEB6u64 | ((csar & 0xffff) << 16));
-                e::log(0xDEB7u64 | ((rip64 & 0xffff) << 16)); e::log(0xDEB8 | (((rip64>>16)&0xffff)<<16)); e::log(0xDEB9 | (((rip64>>32)&0xffff)<<16)); e::log(0xDEBA | (((rip64>>48)&0xffff)<<16));
-                e::log(0xDE93u64 | ((erip & 0xffff) << 16));
-                e::log(0xDE94u64 | (((erip >> 16) & 0xffff) << 16));
-                let rsp = e::vcpu_vmread(slot, 0x681c);
-                let ssb = e::vcpu_vmread(slot, 0x680a);
-                let sss = e::vcpu_vmread(slot, 0x0804);
-                let ssar = e::vcpu_vmread(slot, 0x4804);
-                e::log(0xDFC0u64 | ((rsp & 0xffff) << 16)); e::log(0xDFC1 | (((rsp>>16)&0xffff)<<16)); e::log(0xDFD4 | (((rsp>>32)&0xffff)<<16)); e::log(0xDFD5 | (((rsp>>48)&0xffff)<<16));
-                e::log(0xDFC2u64 | ((ssb & 0xffff) << 16));
-                e::log(0xDFC3u64 | ((sss & 0xffff) << 16));
-                e::log(0xDFC4u64 | ((ssar & 0xffff) << 16));
-                // read 8 bytes at RSP (is it mapped/writable region?)
-                let rp = (rsp & 0x0fffffff) as usize;
-                let mut w=0u64; for b in 0..8 { w |= (unsafe{core::ptr::read_volatile((rgn_va+rp+b) as *const u8)} as u64)<<(b*8); }
-                e::log(0xDFC5u64 | ((w & 0xffff) << 16)); e::log(0xDFC6 | (((w>>16)&0xffff)<<16));
-                e::log(0xDE95u64 | (((erip>>32) & 0xffff) << 16));
-                e::log(0xDE96u64 | (((erip>>48) & 0xffff) << 16));
-                e::log(0xDE9Du64 | ((errc & 0xffff) << 16));   // PF error code
-                e::log(0xDE9Au64 | ((gla & 0xffff) << 16));
-                e::log(0xDE9Bu64 | (((gla >> 16) & 0xffff) << 16));
-                e::log(0xDE9Cu64 | (((gla >> 32) & 0xffff) << 16));
-                e::log(0xDE9Eu64 | ((cr3 & 0xffff) << 16));
-                // 4-level walk of CR3 for GLA (4K pages): PML4->PDPT->PD->PT.
-                let rd = |g: usize| -> u64 { unsafe { core::ptr::read_volatile((rgn_va + g) as *const u64) } };
-                let g = gla as usize;
-                let pml4e = rd(cr3 as usize + ((g>>39)&0x1ff)*8);
-                let pde_g = (pml4e & 0x000f_ffff_ffff_f000) as usize;
-                let pdpte = if pml4e&1!=0 { rd(pde_g + ((g>>30)&0x1ff)*8) } else {0};
-                let pd_g = (pdpte & 0x000f_ffff_ffff_f000) as usize;
-                let pde = if pdpte&1!=0 && pdpte&0x80==0 { rd(pd_g + ((g>>21)&0x1ff)*8) } else {0};
-                e::log(0xDEA0u64 | ((pml4e & 0xffff) << 16));
-                e::log(0xDEA1u64 | ((pdpte & 0xffff) << 16));
-                e::log(0xDEA2u64 | ((pde & 0xffff) << 16));
-                e::log(0xDEA3u64 | (((pde>>16)&0xffff) << 16));
-                let rsp = e::vcpu_vmread(slot, 0x681c);
-                e::log(0xDEB4u64 | ((rsp & 0xffff) << 16));
-                e::log(0xDEB5u64 | (((rsp>>16)&0xffff) << 16));
-                // instruction bytes at faulting rip (phys = rip - 0xffffffff80000000 if high)
-                let phys = (erip.wrapping_sub(0xffffffff80000000u64)) as usize; // high-half -> phys
-                let mut w=0u32; for b in 0..4 { w |= (unsafe{core::ptr::read_volatile((rgn_va+phys+b) as *const u8)} as u32)<<(b*8); }
-                e::log(0xDEB6u64 | ((w as u64 & 0xffff) << 16));
-                e::log(0xDEB7u64 | (((w as u64>>16)&0xffff) << 16));
+                e::log(0xE000u64 | (((info & 0xff) as u64) << 16));   // vector
+                e::log(0xE001u64 | ((errc & 0xffff) << 16));          // error code
+                e::log(0xE002u64 | ((rip & 0xffff) << 16));
+                e::log(0xE003u64 | (((rip >> 16) & 0xffff) << 16));
+                e::log(0xE004u64 | (((rip >> 32) & 0xffff) << 16));
+                e::log(0xE005u64 | (((rip >> 48) & 0xffff) << 16));
+                e::log(0xE006u64 | ((rsp & 0xffff) << 16));
+                e::log(0xE007u64 | (((rsp >> 16) & 0xffff) << 16));
+                e::log(0xE008u64 | (((rsp >> 32) & 0xffff) << 16));
+                e::log(0xE009u64 | (((rsp >> 48) & 0xffff) << 16));
+                e::log(0xE00Au64 | ((cr3 & 0xffff) << 16));
+                e::log(0xE00Bu64 | (((cr3 >> 16) & 0xffff) << 16));
+                e::log(0xE00Cu64 | (((cr3 >> 32) & 0xffff) << 16));
+                e::log(0xE00Du64 | ((cr0 & 0xffff) << 16));
+                e::log(0xE00Eu64 | ((csar & 0xffff) << 16));
+                // Walk the guest's CURRENT CR3 for VA=rip. 4-level, handle 2MiB and 1GiB leaves.
+                let rd = |g: u64| -> u64 { unsafe { core::ptr::read_volatile((rgn_va + (g as usize & 0x0fffffff)) as *const u64) } };
+                let cr3b = cr3 & !0xfffu64;
+                let pml4e = rd(cr3b + ((rip >> 39) & 0x1ff) * 8);
+                let mut phys = 0u64; let mut leaf_kind = 0u64; // 0=none,1=1G,2=2M,3=4K
+                if pml4e & 1 != 0 {
+                    let pdpt_g = pml4e & 0x000f_ffff_ffff_f000;
+                    let pdpte = rd(pdpt_g + ((rip >> 30) & 0x1ff) * 8);
+                    if pdpte & 1 != 0 {
+                        if pdpte & 0x80 != 0 { phys = (pdpte & 0x000f_ffff_c000_0000) | (rip & 0x3fff_ffff); leaf_kind = 1; }
+                        else {
+                            let pd_g = pdpte & 0x000f_ffff_ffff_f000;
+                            let pde = rd(pd_g + ((rip >> 21) & 0x1ff) * 8);
+                            if pde & 1 != 0 {
+                                if pde & 0x80 != 0 { phys = (pde & 0x000f_ffff_ffe0_0000) | (rip & 0x1f_ffff); leaf_kind = 2; }
+                                else {
+                                    let pt_g = pde & 0x000f_ffff_ffff_f000;
+                                    let pte = rd(pt_g + ((rip >> 12) & 0x1ff) * 8);
+                                    if pte & 1 != 0 { phys = (pte & 0x000f_ffff_ffff_f000) | (rip & 0xfff); leaf_kind = 3; }
+                                }
+                            }
+                        }
+                    }
+                }
+                e::log(0xE00Fu64 | ((leaf_kind & 0xffff) << 16));
+                e::log(0xE010u64 | ((phys & 0xffff) << 16));
+                e::log(0xE011u64 | (((phys >> 16) & 0xffff) << 16));
+                e::log(0xE012u64 | (((phys >> 32) & 0xffff) << 16));
+                let mut w = 0u64;
+                if leaf_kind != 0 { for b in 0..8 { w |= (unsafe{core::ptr::read_volatile((rgn_va + (phys as usize & 0x0fffffff) + b) as *const u8)} as u64) << (b*8); } }
+                e::log(0xE013u64 | ((w & 0xffff) << 16));
+                e::log(0xE014u64 | (((w >> 16) & 0xffff) << 16));
+                e::log(0xE015u64 | (((w >> 32) & 0xffff) << 16));
+                e::log(0xE016u64 | (((w >> 48) & 0xffff) << 16));
+                let gla = e::vcpu_vmread(slot, 0x640a);
+                e::log(0xE01Bu64 | ((gla & 0xffff) << 16)); e::log(0xE01C | (((gla>>16)&0xffff)<<16)); e::log(0xE01D | (((gla>>32)&0xffff)<<16));
+                e::log(0xE017u64 | (((ridx as u64) & 0xffff) << 16));
+                // dump last 24 rips (ring[ridx-24..ridx])
+                for k in 0..24usize {
+                    if ridx >= 24 {
+                        let rv = ring[(ridx - 24 + k) % 512];
+                        e::log((0xE100u64 + k as u64) | ((rv & 0xffff) << 16));
+                        e::log((0xE200u64 + k as u64) | (((rv >> 16) & 0xffff) << 16));
+                        e::log((0xE300u64 + k as u64) | (((rv >> 32) & 0xffff) << 16));
+                        e::log((0xE400u64 + k as u64) | (((rv >> 48) & 0xffff) << 16));
+                    }
+                }
                 break;
             }
             48 => {
@@ -562,11 +565,58 @@ const KERNEL_ENTRY: u32 = 0x100000;
                 let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 1 } else { l } };
                 e::vcpu_vmwrite(slot, 0x681e, rip + ilen);
             }
+            37 => {
+                let r = e::vcpu_vmread(slot, 0x681e);
+                ring[ridx % 512] = r;
+                if (r & 0xffffffff) == 0x3f143b9 && rdi_done == 0 {
+                    rdi_done = 1;
+                    let r8v = e::vcpu_getgpr(slot, 8);
+                    let rdiv = e::vcpu_getgpr(slot, 7);
+                    let rcxv = e::vcpu_getgpr(slot, 1);
+                    e::log(0xE030u64 | ((r8v & 0xffff) << 16)); e::log(0xE031 | (((r8v>>16)&0xffff)<<16)); e::log(0xE032 | (((r8v>>32)&0xffff)<<16)); e::log(0xE033 | (((r8v>>48)&0xffff)<<16));
+                    e::log(0xE034u64 | ((rdiv & 0xffff) << 16)); e::log(0xE035 | (((rdiv>>16)&0xffff)<<16)); e::log(0xE036 | (((rdiv>>32)&0xffff)<<16));
+                    e::log(0xE037u64 | ((rcxv & 0xffff) << 16));
+                }
+                if ridx % 2000 == 0 { e::log(0xE017u64 | (((ridx as u64) & 0xffff) << 16)); e::log(0xE018 | ((r & 0xffff) << 16)); e::log(0xE019 | (((r>>16)&0xffff)<<16)); e::log(0xE01A | (((r>>32)&0xffff)<<16)); }
+                ridx += 1;
+                let pri = e::vcpu_vmread(slot, 0x4002) | (1 << 27);
+                e::vcpu_vmwrite(slot, 0x4002, pri);
+            }
+            49 => {
+                let gpa = e::vcpu_vmread(slot, 0x2400);
+                let rip = e::vcpu_vmread(slot, 0x681e);
+                let cr3 = e::vcpu_vmread(slot, 0x6802);
+                let gla = e::vcpu_vmread(slot, 0x640a);
+                e::log(0xE040u64 | ((gpa & 0xffff) << 16)); e::log(0xE041 | (((gpa>>16)&0xffff)<<16)); e::log(0xE042 | (((gpa>>32)&0xffff)<<16));
+                e::log(0xE044u64 | ((rip & 0xffff) << 16)); e::log(0xE045 | (((rip>>16)&0xffff)<<16)); e::log(0xE046 | (((rip>>32)&0xffff)<<16));
+                e::log(0xE047u64 | ((cr3 & 0xffff) << 16)); e::log(0xE048 | (((cr3>>16)&0xffff)<<16)); e::log(0xE049 | (((cr3>>32)&0xffff)<<16));
+                e::log(0xE04Au64 | ((gla & 0xffff) << 16)); e::log(0xE04B | (((gla>>16)&0xffff)<<16));
+                // EPT PT entry for gpa 0x4000: our EPT_PD[0] -> pt, pt[4].
+                let ept_pte = unsafe { core::ptr::read_volatile((rgn_va + EPT_PT + 4*8) as *const u64) };
+                e::log(0xE050u64 | ((ept_pte & 0xffff) << 16)); e::log(0xE051 | (((ept_pte>>16)&0xffff)<<16)); e::log(0xE052 | (((ept_pte>>32)&0xffff)<<16));
+                // guest PML4[0] @ 0x4000 and PD entries
+                let gp0 = unsafe { core::ptr::read_volatile((rgn_va + 0x4000) as *const u64) };
+                let gp511 = unsafe { core::ptr::read_volatile((rgn_va + 0x4000 + 511*8) as *const u64) };
+                e::log(0xE053u64 | ((gp0 & 0xffff) << 16)); e::log(0xE054 | (((gp0>>16)&0xffff)<<16));
+                e::log(0xE055u64 | ((gp511 & 0xffff) << 16)); e::log(0xE056 | (((gp511>>16)&0xffff)<<16));
+                e::log(0xDE98u64 | (49u64 << 16));
+                break;
+            }
             _ => { e::log(0xDE98u64 | (((reason & 0xffff) as u64) << 16)); break; }
         }
     }
     let _ = hlt;
     let _ = hlt;
     let _ = hlt;
+    e::log(0xE020u64 | (((ridx as u64) & 0xffff) << 16));
+    for k in 0..32usize {
+        if ridx >= 32 {
+            let rv = ring[(ridx - 32 + k) % 512];
+            e::log((0xE100u64 + k as u64) | ((rv & 0xffff) << 16));
+            e::log((0xE200u64 + k as u64) | (((rv >> 16) & 0xffff) << 16));
+            e::log((0xE300u64 + k as u64) | (((rv >> 32) & 0xffff) << 16));
+            e::log((0xE400u64 + k as u64) | (((rv >> 48) & 0xffff) << 16));
+        }
+    }
     e::exit(0);
 }
