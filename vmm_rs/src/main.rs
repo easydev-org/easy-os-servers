@@ -119,6 +119,10 @@ pub extern "C" fn _start() -> ! {
     // Fixed-offset layout within the region.
     // EPT structures live at the TOP of the region (0x7F00000 = 127 MiB), far
     // from Linux-usable RAM (~1..127 MiB) so Linux writes never corrupt them.
+    // EPT structures live LOW (0x10000..), below the 1 MiB boot area, so the entire
+    // Linux-usable RAM (1 MiB..128 MiB) is free for the decompressor's in-place
+    // relocation of the compressed input above the 72 MiB output. (64 PTs = 256 KiB
+    // fit in 0x10000..0x50000, clear of guest page tables at 0x4000-0x9000.)
     const EPT_PML4: usize = 0x7F00000;
     const EPT_PDPT: usize = 0x7F01000;
     const EPT_PD:   usize = 0x7F02000;
