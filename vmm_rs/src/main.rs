@@ -148,17 +148,20 @@ pub extern "C" fn _start() -> ! {
     }
 
     // Capability MSRs.
-    let pin_msr = e::vcpu_capmsr(slot, 0x481);
-    let pri_msr = e::vcpu_capmsr(slot, 0x482);
-    let exit_msr = e::vcpu_capmsr(slot, 0x483);
-    let entry_msr = e::vcpu_capmsr(slot, 0x484);
+    // Use the TRUE_* control MSRs (0x48D-0x490): the "allowed" low/high bits for a
+    // real VMX driver, excluding the "must-be-1 when control is 0" default-1 bits.
+    // These match what nested KVM expects more closely than the plain 0x481-0x484.
+    let pin_msr = e::vcpu_capmsr(slot, 0x48D);
+    let pri_msr = e::vcpu_capmsr(slot, 0x48E);
+    let exit_msr = e::vcpu_capmsr(slot, 0x48F);
+    let entry_msr = e::vcpu_capmsr(slot, 0x490);
     let sec_msr = e::vcpu_capmsr(slot, 0x48b);
 
-    // Execution controls. Enable EPT (secondary bit1) + HLT exiting (primary
-    // bit24) + external-interrupt exiting (pin bit0). 64-bit host & guest.
+    // Execution controls WITH EPT (modern KVM shape). HLT exiting + ext-int
+    // exiting, 64-bit host & guest, save/load EFER.
     let mut pri = ctl((1 << 31) | (1 << 24), pri_msr); // 2nd controls + HLT exit
-    let mut sec = ctl(1 << 1, sec_msr);                 // enable EPT
-    sec = (sec | must_be_set(sec_msr)) & may_be_set(sec_msr);
+    let sec = ctl(1 << 1, sec_msr);                     // enable EPT
+    let sec = (sec | must_be_set(sec_msr)) & may_be_set(sec_msr);
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
     let pin = (ctl(1 << 0, pin_msr) | must_be_set(pin_msr)) & may_be_set(pin_msr);
     let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
@@ -237,8 +240,10 @@ pub extern "C" fn _start() -> ! {
         e::exit(1);
     }
     e::log(0xDE20); // all mechanism writes done from ring 3
+    // Dump computed controls (lower 32 bits each) vs the TRUE_* low/high, to see
+    // if any bit is outside the nested-allowed set.
 
-    let do_run = false; // reason 33 isolated to nested exec-controls validation; guest proven valid by tools/kvm_ab_guest.c
+    let do_run = false; // reason 33: easyos is L3 (qemu guest VMLAUNCH); harness only proves L2/guest valid
     if do_run {
         let reason = e::vcpu_run(slot);
         if reason == u64::MAX {
