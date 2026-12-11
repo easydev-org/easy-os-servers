@@ -664,6 +664,7 @@ pub extern "C" fn _start() -> ! {
                     c &= !(1u32 << 27);
                     c &= !(1u32 << 28);
                 }
+                if leaf == 1 { e::log(0xDB50u64|(((d as u64)&0xffff)<<16)); }
                 // Clear INVPCID (CPUID.7:0 EBX bit10): nested VMX here does not permit the
                 // INVPCID instruction -> #UD in native_flush_tlb_global. Linux then uses
                 // the legacy CR4.PGE TLB-flush path.
@@ -709,6 +710,7 @@ pub extern "C" fn _start() -> ! {
                         tsc_base
                     }
                     0x1b => { // IA32_APIC_BASE: report xAPIC enabled at 0xFEE00000
+                        e::log(0xDB51u64|(((n as u64)&0xffff)<<16));
                         0x0000_0000_fee0_0900u64
                     }
                     _ => e::msr_read(msr),
