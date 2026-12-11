@@ -379,8 +379,8 @@ pub extern "C" fn _start() -> ! {
     // working KVM reports CR0=0x80000021 (note bit5). 0x21 low bits = PE|NE.
     let cr0v = 0x8000_0021u64; // PE|NE|PG
     ok &= e::vcpu_vmwrite(slot, GUEST_CR0, cr0v);
-    ok &= e::vcpu_vmwrite(slot, CTL_CR0_MASK, 1u64 << 31); // host-own CR0.PG -> every PG toggle exits
-    ok &= e::vcpu_vmwrite(slot, CTL_CR0_SHADOW, cr0v); // read-shadow = current CR0
+    ok &= e::vcpu_vmwrite(slot, CTL_CR0_MASK, 0); // guest owns CR0 (native PG; VMX saves/restores)
+    ok &= e::vcpu_vmwrite(slot, CTL_CR0_SHADOW, 0);
     // CR4: PAE (bit5, long mode) + VMXE (bit13). Under nested KVM the L2 guest is
     // itself in VMX operation, and nested_guest_cr4_valid requires
     // VMXON_CR4_ALWAYSON = X86_CR4_VMXE (bit13) to be SET. Omitting VMXE is exactly
