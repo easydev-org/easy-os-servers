@@ -921,7 +921,7 @@ pub extern "C" fn _start() -> ! {
                 // Preemption-timer exit: rearm and sample the guest RIP to see where it is.
                 cnt_oth += 1;
 
-                if cnt_oth % 1500 == 0 {
+                if cnt_oth % 500 == 0 {
                     // Dump the tail of the exit ring so we see the last real activity
                     // before the guest went into a pure-timer spin (dead/stuck).
                     for kk in 0..6 {
