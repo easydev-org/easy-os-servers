@@ -1051,6 +1051,18 @@ pub extern "C" fn _start() -> ! {
                 let gpa = e::vcpu_vmread(slot, 0x2400);
                 let gla = e::vcpu_vmread(slot, 0x640a);
                 let erip = e::vcpu_vmread(slot, 0x681e);
+                // DIAG: decode the faulting instruction (first 8 bytes) so we know the MOV form.
+                {
+                    let cr3 = e::vcpu_vmread(slot, 0x6802);
+                    let ipa = unsafe { gva_to_gpa(rgn_va, cr3, erip) };
+                    if ipa != u64::MAX {
+                        let mut b = 0u64;
+                        for i in 0..8 { b |= (unsafe { core::ptr::read_volatile((rgn_va + (ipa as usize & 0x0fff_ffff) + i) as *const u8) } as u64) << (i*8); }
+                        e::log(0xDB40u64|((b&0xffff)<<16)); e::log(0xDB41u64|(((b>>16)&0xffff)<<16));
+                        e::log(0xDB42u64|(((b>>32)&0xffff)<<16)); e::log(0xDB43u64|(((b>>48)&0xffff)<<16));
+                        
+                    }
+                }
                 let q = e::vcpu_vmread(slot, 0x6400);
                 e::log(0xA000u64 | ((gpa & 0xffff) << 16)); e::log(0xA001 | (((gpa>>16)&0xffff)<<16)); e::log(0xA002 | (((gpa>>32)&0xffff)<<16));
                 e::log(0xA003u64 | ((gla & 0xffff) << 16)); e::log(0xA004 | (((gla>>16)&0xffff)<<16)); e::log(0xA005 | (((gla>>32)&0xffff)<<16));
