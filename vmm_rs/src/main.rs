@@ -437,6 +437,14 @@ pub extern "C" fn _start() -> ! {
         let entry = unsafe { core::ptr::read_volatile((rgn_va + 0x1000usize) as *const u64) };
         ok &= e::vcpu_vmwrite(slot, GUEST_RIP, entry & 0xffff_ffff);
         e::vcpu_setgpr(slot, 3, si); // RBX = start_info
+        // Match easyemu's PVH entry register state exactly: rsp/rbp/rsi = 0, rflags=2.
+        // A stale rsp (leftover from the Linux path) can derail the tiny PVH trampoline before
+        // it sets up its own stack, altering early per-CPU/pmap setup.
+        ok &= e::vcpu_vmwrite(slot, GUEST_RSP, 0);
+        e::vcpu_setgpr(slot, 4, 0); // RSP via GPR too
+        e::vcpu_setgpr(slot, 5, 0); // RBP
+        e::vcpu_setgpr(slot, 6, 0); // RSI
+        ok &= e::vcpu_vmwrite(slot, GUEST_RFLAGS, 0x2);
         e::log(0xDE60u64 | ((entry & 0xffff) << 16));
         e::log(0xDE61u64 | ((si & 0xffff) << 16));
     }
