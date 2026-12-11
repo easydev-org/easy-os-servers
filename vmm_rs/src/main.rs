@@ -572,6 +572,7 @@ pub extern "C" fn _start() -> ! {
             }
             32 => {
                 let msrw = e::vcpu_getgpr(slot, RCX) as u32;
+                if msrw==0xc0000081||msrw==0xc0000082||msrw==0xc0000084 { e::log(0xCB91u64 | (((n as u64)&0xffff) << 16)); e::log(0xCB92u64 | (((msrw as u64)&0xffff) << 16)); }
                 if msrw == 0x6e0 { tsd_wr += 1; }
                 if msrw == 0xc0000082 || msrw == 0xc0000081 || msrw == 0xc0000084 { e::log(0xCB90u64 | (((msrw as u64) & 0xffff) << 16)); }
                 // WRMSR: index=ECX, value=EAX:EDX. EFER -> VMCS guest EFER (keep LMA);
