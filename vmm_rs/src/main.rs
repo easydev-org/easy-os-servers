@@ -109,7 +109,7 @@ static mut MSR_LIST_PA: u64 = 0;
 static mut VIRT_BASE: u64 = 0;         // MMIO GPA base (e.g. 0x0A000000)
 static mut DISK_VA: usize = 0;         // host VA of the disk backing region
 static mut DISK_SECTORS: u64 = 0;      // capacity in 512-byte sectors
-static mut VIRT_DEVFEAT: u64 = (1u64<<32) | 1u64;  // VERSION_1(bit32) + NOTIFY_ON_EMPTY(bit0)
+static mut VIRT_DEVFEAT: u64 = (1u64<<32) | (1u64<<0) | (1u64<<2) | (1u64<<6) | (1u64<<9);  // VERSION_1 + NOTIFY + SEG_MAX + BLK_SIZE + FLUSH
 static mut VIRT_STATUS: u32 = 0;
 static mut VIRT_FSEL: u32 = 0;
 static mut cnt48v: u32 = 0; // device features select (0=low,1=high)
