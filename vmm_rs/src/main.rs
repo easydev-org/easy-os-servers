@@ -606,9 +606,9 @@ pub extern "C" fn _start() -> ! {
         };
         wr(0x390, count);
         if unsafe { PVH_MODE } && (count & 0x3ff) == 0 {
-            e::log(0xDB90u64|((init&0xffff)<<16));
-            e::log(0xDB91u64|((count&0xffff)<<16));
-            e::log(0xDB92u64|((lvt&0xffff)<<16));
+            e::log(0xDB90u64|(((init as u64)&0xffff)<<16));
+            e::log(0xDB91u64|(((count as u64)&0xffff)<<16));
+            e::log(0xDB92u64|(((lvt as u64)&0xffff)<<16));
         }
     };
     for _ in 0..300000 {
