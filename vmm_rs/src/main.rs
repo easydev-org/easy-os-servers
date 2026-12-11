@@ -963,6 +963,22 @@ pub extern "C" fn _start() -> ! {
                 // bits 7:0). Without a real tick the guest's schedule_timeout / hung_task
                 // spins forever. Inject via VM-entry interruption-info (external IRQ).
                 cnt_oth += 1;
+                // Once the guest is in ring-3 (CS=0x33), its IDT + interrupt routing are fully
+                // up, so injecting is safe (earlier attempts injected pre-user and broke boot).
+                // Both the kernel console (ttyS0) and the timer need interrupts to progress:
+                // without them jiffies freezes and the UART FIFO never drains, so even "Run /init"
+                // and the /init banner stay stuck. Deliver IRQ0 (timer, vec 0x20) and IRQ4
+                // (COM1 TX, vec 0x24) once user mode is observed.
+                {
+                    let cs = e::vcpu_vmread(slot, 0x0802) & 0xffff;
+                    if (cs & 3) == 3 {
+                        if cnt_oth % 16 == 0 {
+                            e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | 0x20);
+                        } else if cnt_oth % 16 == 8 {
+                            e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | 0x24);
+                        }
+                    }
+                }
                 {
                     // The guest uses the PIT (IRQ0 -> vector 0x20) for its tick; it does
                     // not program the LAPIC timer (LVT stays 0). Deliver IRQ0 (vector 0x20)
