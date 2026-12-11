@@ -76,6 +76,7 @@ const UP: u64 = 0xDE00;
 const FAIL: u64 = 0xDEFF;
 const ENTERED: u64 = 0xDE01;
 
+static mut MSR_LIST_VA: u64 = 0;
 fn must_be_set(v: u64) -> u32 { v as u32 }
 fn may_be_set(v: u64) -> u32 { (v >> 32) as u32 }
 fn ctl(desired: u32, msr: u64) -> u32 { (desired | must_be_set(msr)) & may_be_set(msr) }
@@ -260,12 +261,6 @@ pub extern "C" fn _start() -> ! {
     let exit_msr = e::vcpu_capmsr(slot, 0x48F);
     let entry_msr = e::vcpu_capmsr(slot, 0x490);
     let sec_msr = e::vcpu_capmsr(slot, 0x48b);
-    // Probe: are MSR-load/store list controls available? entry ctl bit13 (load MSRs),
-    // exit ctl bit13 (save MSRs), bit14 (load MSRs). must-low bits and may-high bits.
-    e::log(0x0D00u64 | (((entry_msr & 0xffff) & 0xffff) << 16));
-    e::log(0x0D01u64 | ((((entry_msr>>32) & 0xffff)) << 16));
-    e::log(0x0D02u64 | ((exit_msr & 0xffff) << 16));
-    e::log(0x0D03u64 | (((exit_msr>>32) & 0xffff) << 16));
 
     // Execution controls WITHOUT EPT (nested KVM shadow-pages). HLT exiting +
     // ext-int exiting, 64-bit host & guest.
@@ -283,6 +278,27 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, CTL_PRIMARY, pri as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_SECONDARY, sec as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_EXIT, exi as u64);
+
+    // ---- VMCS MSR-load list: hardware-load guest STAR/LSTAR/CSTAR/FMASK on entry ----
+    {
+        const ML: usize = 0x0FF10000;
+        let ml_va = rgn_va + ML;
+        let ml_pa = rgn_pa + ML as u64;
+        let msrs: [u32;4] = [0xc0000081, 0xc0000082, 0xc0000083, 0xc0000084];
+        for (i,&m) in msrs.iter().enumerate() {
+            let e = ml_va + i*16;
+            unsafe {
+                core::ptr::write_unaligned(e as *mut u32, m);
+                core::ptr::write_unaligned((e+4) as *mut u32, 0);
+                core::ptr::write_unaligned((e+8) as *mut u64, 0);
+            }
+        }
+        e::vcpu_vmwrite(slot, 0x401a, 4);        // ENTRY_MSR_LOAD_COUNT
+        e::vcpu_vmwrite(slot, 0x401c, ml_pa);    // ENTRY_MSR_LOAD_ADDR
+        let ent2 = e::vcpu_vmread(slot, CTL_ENTRY) | (1 << 13);
+        e::vcpu_vmwrite(slot, CTL_ENTRY, ent2);
+        unsafe { MSR_LIST_VA = ml_va as u64; }
+    }
     ok &= e::vcpu_vmwrite(slot, CTL_ENTRY, ent as u64);
     // EPTP: EPT PML4 physical | (WB memory type 6) | (walk length 3) = bits 3-5=3.
     let eptp = (rgn_pa + EPT_PML4 as u64) | (3 << 3) | (6 << 0);
@@ -621,10 +637,10 @@ pub extern "C" fn _start() -> ! {
                     }
                     // syscall MSRs: the guest owns the hardware ones (easyos userland
                     // enters via int 0x80, not syscall, so host LSTAR/STAR are unused).
-                    0xc0000081 => { e::vcpu_setmsrshadow(slot, 3, val); } // STAR
-                    0xc0000082 => { e::vcpu_setmsrshadow(slot, 4, val); } // LSTAR
-                    0xc0000083 => { e::vcpu_setmsrshadow(slot, 5, val); } // CSTAR
-                    0xc0000084 => { e::vcpu_setmsrshadow(slot, 6, val); } // FMASK
+                    0xc0000081 => { e::vcpu_setmsrshadow(slot, 3, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+8) as *mut u64, val); } } } // STAR
+                    0xc0000082 => { e::vcpu_setmsrshadow(slot, 4, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+16+8) as *mut u64, val); } } } // LSTAR
+                    0xc0000083 => { e::vcpu_setmsrshadow(slot, 5, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+32+8) as *mut u64, val); } } } // CSTAR
+                    0xc0000084 => { e::vcpu_setmsrshadow(slot, 6, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+48+8) as *mut u64, val); } } } // FMASK
                     _ => {
                         // Other MSRs: emulate read-back only (writing host MSRs from a
                         // guest is unsafe and usually wrong). Store nothing for now.
