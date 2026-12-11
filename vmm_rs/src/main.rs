@@ -422,7 +422,7 @@ pub extern "C" fn _start() -> ! {
     // faulting), letting us see what Linux trips on. We re-inject it afterwards.
     let exc_bitmap: u32 = 0; // trap nothing; guest handles all faults via its own IDT
     // DIAG: trap #PF (vector 14) and reinject, to observe the recursive-fault chain.
-    ok &= e::vcpu_vmwrite(slot, 0x4004, (exc_bitmap | (1u32<<14)) as u64); // CTL_EXCEPTION_BITMAP (#PF trap: DIAG)
+    ok &= e::vcpu_vmwrite(slot, 0x4004, exc_bitmap as u64); // CTL_EXCEPTION_BITMAP
     // EFER: LME=1 and LMA=1. With the "IA-32e mode guest" entry control set, the
     // guest-state EFER.LMA must be 1 (SDM 26.3.1.4) — LMA=0 is invalid guest state.
     ok &= e::vcpu_vmwrite(slot, 0x2806, (1u64<<8)|(1u64<<10)); // LME|LMA
@@ -527,6 +527,7 @@ pub extern "C" fn _start() -> ! {
                 e::log(0xE506u64|((e::vcpu_exitinfo(slot,0)&0xffff)<<16));
             }
         }
+        if n == 38000 { e::vcpu_vmwrite(slot, 0x4004, (1u64<<14)); } // DIAG: start trapping #PF late
         if n <= 40 { e::log(0xC700u64 | (((n as u64) & 0xffff) << 16)); e::log(0xC701u64 | ((reason & 0xffff) << 16)); }
         if (n <= 6 || (n>=3000 && n<=3010)) { let rp = e::vcpu_vmread(slot,0x681e); e::log(0xC800u64|(((n as u64)&0xffff)<<16)); e::log(0xC801u64|((reason&0xffff)<<16)); e::log(0xC802u64|((rp&0xffff)<<16)); e::log(0xC803u64|(((rp>>16)&0xffff)<<16)); }
         if reason == 0xFFFF || reason == u64::MAX {
