@@ -1101,20 +1101,22 @@ pub extern "C" fn _start() -> ! {
                 // boot). Rate: one IRQ0 per ~10 host-TSC-ms.
                 cnt_oth += 1;
                 {
-                    if unsafe { KVMCLOCK_ON } && n > 25000 {
-                        // Read host TSC; deliver when >= tick_interval since last tick.
-                        let now = unsafe { let lo: u32; let hi: u32;
-                            core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack));
-                            ((hi as u64) << 32) | lo as u64 };
-                        // 2.9 GHz -> 100 Hz tick = 29,000,000 TSC per tick.
-                        if now.wrapping_sub(next_tick) < (1u64 << 63) {
-                            if now >= next_tick {
-                                e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | 0x20); // IRQ0 timer
-                                next_tick = now.wrapping_add(29_000_000);
-                            }
-                        } else {
-                            next_tick = now.wrapping_add(29_000_000);
+                    // REAL TSC-deadline APIC timer: the guest armed MSR 0x6e0 (TSC_DEADLINE) with an
+                    // absolute host-TSC value, and set the LVT timer vector (0xec). When host TSC
+                    // reaches the deadline, deliver that vector as a real interrupt and clear the
+                    // deadline — exactly the hardware TSC-deadline timer's contract.
+                    let now = unsafe { let lo: u32; let hi: u32;
+                        core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack));
+                        ((hi as u64) << 32) | lo as u64 };
+                    let dl = unsafe { TSC_DEADLINE };
+                    if dl != 0 && now.wrapping_sub(dl) < (1u64 << 63) {
+                        // now >= dl (no wrap in the near future)
+                        let lvt = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x320) as *const u32) };
+                        let vec = (lvt & 0xff) as u64;
+                        if vec >= 0x20 && vec < 0xff {
+                            e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | vec);
                         }
+                        unsafe { TSC_DEADLINE = 0; } // one-shot: guest re-arms on handler entry
                     }
                 }
                 if cnt_oth % 5000 == 0 {
