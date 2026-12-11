@@ -201,9 +201,14 @@ pub extern "C" fn _start() -> ! {
             // EPT_PML4[0] already points to EPT_PDPT; add pdpt entry.
             wr(rgn_va + EPT_PDPT + pdpt_i*8, (rgn_pa + L_PD as u64) | EPT_R | EPT_W | EPT_X);
             wr(rgn_va + L_PD + pd_i*8, (rgn_pa + L_PT as u64) | EPT_R | EPT_W | EPT_X);
-            // Map the whole LAPIC 2MiB window's used pages to the same scratch page.
+            // REAL LAPIC device model: map the LAPIC 2MiB window to a backing page with EPT
+            // READ-ONLY. A guest WRITE now raises an EPT violation (reason 48) which our
+            // userspace device model services (decode the MOV, update the real register file),
+            // exactly like bhyve's vlapic. Reads stay mapped so the guest reads the live regs.
+            // (Writes are replayed by us; reads hit the backing page we keep updated.)
+            let lapic_pte = (rgn_pa + L_SCRATCH as u64) | EPT_R | EPT_X; // no EPT_W
             for k in 0..512usize {
-                wr(rgn_va + L_PT + k*8, (rgn_pa + L_SCRATCH as u64) | EPT_R | EPT_W | EPT_X);
+                wr(rgn_va + L_PT + k*8, lapic_pte);
             }
             // Seed LAPIC registers in the scratch page (little-endian u32 at reg offset):
             //  ID@0x20=0, VERSION@0x30=0x00170014 (v1.7, 4 LVT), SVR@0xF0=0x1FF (enabled,
@@ -1055,6 +1060,20 @@ pub extern "C" fn _start() -> ! {
                 break;
             }
             52 => {
+                // DIAG: sample the guest's live LAPIC register file (backing page at 0x0FE03000)
+                // so we learn exactly what it programmed (LVT timer 0x320, init 0x380, cur 0x390,
+                // SVR 0xF0, TPR 0x80, divide 0x3E0) and whether TSC-deadline (0x6e0) is armed.
+                if n % 3000 == 0 {
+                    let lb = rgn_va + 0x0FE03000;
+                    let rd = |o: usize| unsafe { core::ptr::read_volatile((lb+o) as *const u32) };
+                    e::log(0xDB30u64|(((n as u64)&0xffff)<<16));
+                    e::log(0xDB31u64|((rd(0x320) as u64 & 0xffff)<<16));   // LVT timer
+                    e::log(0xDB32u64|((rd(0x380) as u64 & 0xffff)<<16));   // initial count
+                    e::log(0xDB33u64|((rd(0x390) as u64 & 0xffff)<<16));   // current count
+                    e::log(0xDB34u64|((rd(0xF0) as u64 & 0xffff)<<16));    // SVR
+                    e::log(0xDB35u64|((rd(0x3E0) as u64 & 0xffff)<<16));   // divide
+                    e::log(0xDB36u64|((tsd_wr as u64 & 0xffff)<<16));      // TSC-deadline writes
+                }
                 // Preemption-timer exit: this is our clock. kvmclock gives the guest time READINGS
                 // but NOT interrupts; the scheduler/timer-wheel only advances when a real timer IRQ
                 // is DELIVERED. So we synthesize a ~100 Hz IRQ0 here, once kvmclock is live (the
