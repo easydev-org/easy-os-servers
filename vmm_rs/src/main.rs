@@ -869,6 +869,9 @@ pub extern "C" fn _start() -> ! {
                 if port == 0x3f8 && !is_in {
                     e::console_put((rax & 0xff) as u8);
                 }
+                if port == 0x3f8 {
+                    e::log(0xDE61u64|(((n as u64)&0xffff)<<16));
+                }
                 // COM1 (0x3f8-0x3ff) serial passthrough: the guest kernel and its
                 // userspace write the serial console via `out` to 0x3f8. Without this
                 // the bytes were silently discarded and no guest output ever appeared.
