@@ -76,6 +76,26 @@ const UP: u64 = 0xDE00;
 const FAIL: u64 = 0xDEFF;
 const ENTERED: u64 = 0xDE01;
 
+// Guest page-table walk: translate a guest virtual address to guest physical using
+// the guest's current CR3, reading memory through the EPT-mapped region buffer.
+unsafe fn gva_to_gpa(rgn_va: usize, cr3: u64, va: u64) -> u64 {
+    let r = |pa: u64| -> u64 { core::ptr::read_volatile((rgn_va + (pa as usize & 0x0fff_ffff)) as *const u64) };
+    let mut table = cr3 & !0xfff;
+    let idx = [(va>>39)&0x1ff, (va>>30)&0x1ff, (va>>21)&0x1ff, (va>>12)&0x1ff];
+    for lvl in 0..4 {
+        let e = r(table + (idx[lvl] as u64)*8);
+        if e & 1 == 0 { return u64::MAX; }
+        if lvl==1 && (e & (1<<7))!=0 { // 2MB page
+            return (e & !0x1f_ffff) | (va & 0x1f_ffff);
+        }
+        if lvl==2 && (e & (1<<7))!=0 { // 1GB page
+            return (e & !0x3fff_ffff) | (va & 0x3fff_ffff);
+        }
+        table = e & !0xfff;
+    }
+    table | (va & 0xfff)
+}
+
 static mut MSR_LIST_VA: u64 = 0;
 static mut MSR_LIST_PA: u64 = 0;
 fn must_be_set(v: u64) -> u32 { v as u32 }
@@ -510,6 +530,17 @@ pub extern "C" fn _start() -> ! {
             e::log(0xE208u64|((gsb&0xffff)<<16)); e::log(0xE209u64|(((gsb>>16)&0xffff)<<16));
             e::log(0xE20Au64|(((gsb>>32)&0xffff)<<16)); e::log(0xE20Bu64|(((gsb>>48)&0xffff)<<16));
             e::log(0xE20Cu64|((cr3&0xffff)<<16)); e::log(0xE20Du64|(((cr3>>16)&0xffff)<<16));
+            if n==30000 {
+                let trb = e::vcpu_vmread(slot, 0x6814);
+                let tss_pa = unsafe { gva_to_gpa(rgn_va, cr3, trb) };
+                let rd = |off: u64| -> u64 { if tss_pa==u64::MAX||tss_pa==0 { 0 } else { unsafe { core::ptr::read_volatile((rgn_va + (tss_pa as usize & 0x0fff_ffff) + off as usize) as *const u64) } } };
+                let r0 = rd(4); let r1 = rd(12); let r2 = rd(20);
+                e::log(0xE220u64|((tss_pa&0xffff)<<16)); e::log(0xE221u64|(((tss_pa>>16)&0xffff)<<16));
+                e::log(0xE222u64|((r0&0xffff)<<16)); e::log(0xE223u64|(((r0>>16)&0xffff)<<16));
+                e::log(0xE224u64|(((r0>>32)&0xffff)<<16)); e::log(0xE225u64|(((r0>>48)&0xffff)<<16));
+                e::log(0xE226u64|((r1&0xffff)<<16)); e::log(0xE227u64|(((r2&0xffff)<<16));
+                e::log(0xE228u64|(((r1>>32)&0xffff)<<16)); e::log(0xE229u64|(((r2>>32)&0xffff)<<16));
+            }
         }
         if n <= 40 { e::log(0xC700u64 | (((n as u64) & 0xffff) << 16)); e::log(0xC701u64 | ((reason & 0xffff) << 16)); }
         if (n <= 6 || (n>=3000 && n<=3010)) { let rp = e::vcpu_vmread(slot,0x681e); e::log(0xC800u64|(((n as u64)&0xffff)<<16)); e::log(0xC801u64|((reason&0xffff)<<16)); e::log(0xC802u64|((rp&0xffff)<<16)); e::log(0xC803u64|(((rp>>16)&0xffff)<<16)); }
