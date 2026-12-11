@@ -394,6 +394,7 @@ pub extern "C" fn _start() -> ! {
     let mut rtc_index = 0u8;
     let mut io_log = 0u32;
     let mut tick_cnt = 0u32;
+    let mut cpuid_log = 0u32;
     let mut cnt_a = 0u32; let mut cnt_1f = 0u32; let mut cnt_20 = 0u32; let mut cnt_30 = 0u32; let mut cnt_48 = 0u32; let mut cnt_12 = 0u32; let mut cnt_oth = 0u32;
     let mut exit_idx = 0usize;
     let mut ridx = 0usize;
