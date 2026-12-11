@@ -951,6 +951,12 @@ pub extern "C" fn _start() -> ! {
                 let cr3 = e::vcpu_vmread(slot, 0x6802);
                 let cr0 = e::vcpu_vmread(slot, 0x6800);
                 let rip = e::vcpu_vmread(slot, 0x681e);
+                // DIAG: GS_BASE, RSP, and the last EXIT_QUAL/detail to see what faulted.
+                let gsb = e::vcpu_vmread(slot, 0x6810);
+                let rspv = e::vcpu_vmread(slot, 0x681c);
+                e::log(0xDD00u64|((gsb&0xffff)<<16)); e::log(0xDD01u64|(((gsb>>16)&0xffff)<<16)); e::log(0xDD02u64|(((gsb>>32)&0xffff)<<16));
+                e::log(0xDD03u64|((rspv&0xffff)<<16)); e::log(0xDD04u64|(((rspv>>16)&0xffff)<<16));
+                e::log(0xDD05u64|((cr3&0xffff)<<16)); e::log(0xDD06u64|(((cr3>>16)&0xffff)<<16));
                 e::log(0xDE91u64 | (((n as u64) & 0xffff) << 16));
                 e::log(0xE100u64 | ((cr3 & 0xffff) << 16)); e::log(0xE101 | (((cr3>>16)&0xffff)<<16)); e::log(0xE102 | (((cr3>>32)&0xffff)<<16));
                 e::log(0xE103u64 | ((cr0 & 0xffff) << 16));
