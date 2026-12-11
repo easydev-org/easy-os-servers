@@ -612,7 +612,7 @@ pub extern "C" fn _start() -> ! {
         }
     };
     for _ in 0..300000 {
-        update_lapic(rgn_va);
+        if unsafe { PVH_MODE } { update_lapic(rgn_va); }
         let reason = e::vcpu_run(slot);
         n += 1;
         unsafe { if KVMCLOCK_ON && (n % 8 == 0) { update_kvmclock(rgn_va, KVMCLOCK_GPA); } }
