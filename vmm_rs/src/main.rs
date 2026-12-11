@@ -287,6 +287,9 @@ pub extern "C" fn _start() -> ! {
     // Use the TRUE_* control MSRs (0x48D-0x490): the "allowed" low/high bits for a
     // real VMX driver, excluding the "must-be-1 when control is 0" default-1 bits.
     // These match what nested KVM expects more closely than the plain 0x481-0x484.
+    // Detect PVH/BSD boot mode early (byte at guest GPA 0x1008 == 1). PVH needs the
+    // 32->64-bit long-mode transition without the preemption timer disturbing it.
+    let pvh_early = unsafe { core::ptr::read_volatile((rgn_va + 0x1008usize) as *const u8) } == 1;
     let pin_msr = e::vcpu_capmsr(slot, 0x48D);
     let pri_msr = e::vcpu_capmsr(slot, 0x48E);
     let exit_msr = e::vcpu_capmsr(slot, 0x48F);
@@ -299,7 +302,9 @@ pub extern "C" fn _start() -> ! {
     let sec = ctl((1 << 1) | (1 << 7), sec_msr);        // enable EPT + unrestricted guest (32-bit prot, PG=0)
     let sec = (sec | must_be_set(sec_msr)) & may_be_set(sec_msr);
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
-    let pin = (ctl(1 << 6, pin_msr) | must_be_set(pin_msr)) & may_be_set(pin_msr); // preemption timer
+    // Preemption timer: Linux needs it (idle driver ticks); PVH must NOT use it during the
+    // 32->64-bit transition (it livelocks the stub: every exit is the timer at the same RIP).
+    let pin = if pvh_early { ctl(0, pin_msr) } else { ctl(1 << 6, pin_msr) };
     let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
     let ent = ctl((1 << 9) | (1 << 15), entry_msr); // IA-32e
 
