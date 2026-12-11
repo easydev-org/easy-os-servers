@@ -434,7 +434,7 @@ pub extern "C" fn _start() -> ! {
                 if leaf == 7 && sub == 0 { b &= !(1u32 << 10); }
                 // Extended-topology leaves (0xB/0x1F): report "not present" (all zero) so
                 // detect_extended_topology() terminates instead of looping on our values.
-                if leaf == 0xb || leaf == 0x1f { a=0; b=0; c=0; d=0; }
+                if leaf == 0xb || leaf == 0x1f || leaf == 0x21 { a=0; b=0; c=0; d=0; }
                 e::vcpu_setgpr(slot, RAX, a as u64);
                 e::vcpu_setgpr(slot, RBX, b as u64);
                 e::vcpu_setgpr(slot, RCX, c as u64);
