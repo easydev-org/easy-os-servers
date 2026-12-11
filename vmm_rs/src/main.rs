@@ -801,7 +801,9 @@ pub extern "C" fn _start() -> ! {
                 // calibration reads EBX from here to size lapic_timer_frequency; returning 0
                 // made it divide by zero (trap 18). Report the real ~2.9 GHz TSC.
                 if leaf == 0x4000_0010 {
-                    a = 2_900_000; b = 0; c = 0; d = 0;
+                    // TSC frequency. FreeBSD's LAPIC calibration reads EBX here (cmp %ebx);
+                    // set both EAX and EBX to the ~2.9 GHz rate in KHz so no divide-by-zero.
+                    a = 2_900_000; b = 2_900_000; c = 0; d = 0;
                 }
                 // KVM pvclock system time leaves (0x40000020..0x40000022) — not needed, zero.
                 if leaf >= 0x4000_0020 && leaf <= 0x4000_0022 { a = 0; b = 0; c = 0; d = 0; }
