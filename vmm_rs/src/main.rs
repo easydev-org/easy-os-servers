@@ -76,6 +76,8 @@ const UP: u64 = 0xDE00;
 const FAIL: u64 = 0xDEFF;
 const ENTERED: u64 = 0xDE01;
 
+static mut MSR_LIST_VA: u64 = 0;
+static mut MSR_LIST_PA: u64 = 0;
 fn must_be_set(v: u64) -> u32 { v as u32 }
 fn may_be_set(v: u64) -> u32 { (v >> 32) as u32 }
 fn ctl(desired: u32, msr: u64) -> u32 { (desired | must_be_set(msr)) & may_be_set(msr) }
