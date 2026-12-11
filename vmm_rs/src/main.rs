@@ -597,8 +597,13 @@ pub extern "C" fn _start() -> ! {
     // working KVM reports CR0=0x80000021 (note bit5). 0x21 low bits = PE|NE.
     let cr0v = 0x8000_0021u64; // PE|NE|PG
     ok &= e::vcpu_vmwrite(slot, GUEST_CR0, cr0v);
-    ok &= e::vcpu_vmwrite(slot, CTL_CR0_MASK, 0); // guest owns CR0 (native PG; VMX saves/restores)
-    ok &= e::vcpu_vmwrite(slot, CTL_CR0_SHADOW, 0);
+    // Trap writes to CR0.PG (bit 31) so reason-28 can keep the VMCS GUEST_CR0 in sync with the
+    // guest's paging enable/disable. Without this, a PVH guest that enables PG inside the stub
+    // had its CR0 clobbered back to the PVH initial value (0x31, PG off) on the next VM-entry,
+    // so it then executed high-half kernel code with paging OFF -> #PF with no IDT -> triple fault.
+    let cr0_mask: u64 = 1u64 << 31; // host-own PG
+    ok &= e::vcpu_vmwrite(slot, CTL_CR0_MASK, cr0_mask);
+    ok &= e::vcpu_vmwrite(slot, CTL_CR0_SHADOW, cr0v & cr0_mask); // shadow = current guest PG
     // CR4: PAE (bit5, long mode) + VMXE (bit13). Under nested KVM the L2 guest is
     // itself in VMX operation, and nested_guest_cr4_valid requires
     // VMXON_CR4_ALWAYSON = X86_CR4_VMXE (bit13) to be SET. Omitting VMXE is exactly
@@ -1149,7 +1154,12 @@ pub extern "C" fn _start() -> ! {
                 // Only CR4 writes are trapped (VMXE mask). CR0/CR3 update natively (no exiting),
                 // so the VMCS guest CR0/CR3 stay in sync via VMX save/restore. Emulating CR3 by
                 // reading the GPR was unreliable (stale register) and broke the pmap switch.
-                if access == 0 && cr == 4 {
+                if access == 0 && cr == 0 && unsafe { PVH_MODE } {
+            let val = e::vcpu_getgpr(slot, reg);
+            e::vcpu_vmwrite(slot, GUEST_CR0, val | 0x10); // apply guest CR0 (+ET)
+            e::vcpu_vmwrite(slot, CTL_CR0_SHADOW, val & (1u64<<31)); // keep shadow PG in sync
+        }
+        if access == 0 && cr == 4 {
                     let val = e::vcpu_getgpr(slot, reg);
                     e::vcpu_vmwrite(slot, 0x6804, val | (1u64 << 13));
                 }
