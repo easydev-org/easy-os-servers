@@ -101,6 +101,15 @@ static mut KVMCLOCK_GPA: u64 = 0;
 static mut KVMCLOCK_ON: bool = false;
 static mut PVH_MODE: bool = false;
 static mut TSC_DEADLINE: u64 = 0;
+// Guest-owned MSR shadow for MSRs that have NO VMCS guest field (KERNEL_GS_BASE, the four
+// SYSCALL MSRs). EFER/GS_BASE/FS_BASE are read back from the VMCS guest fields. RDMSR must
+// return the GUEST's value (FreeBSD read-modify-writes these); returning easyos's host MSR
+// (the old fallthrough to e::msr_read) corrupted the guest's state.
+static mut G_KGS: u64 = 0;
+static mut G_STAR: u64 = 0;
+static mut G_LSTAR: u64 = 0;
+static mut G_CSTAR: u64 = 0;
+static mut G_FMASK: u64 = 0;
 static mut MSR_LIST_PA: u64 = 0;
 // ---- Minimal virtio-mmio block device (for a rootfs disk) ----
 // State: MMIO GPA base, disk region VA/len, feature/status, and the negotiated queue
@@ -1128,6 +1137,19 @@ pub extern "C" fn _start() -> ! {
                         e::log(0xDB51u64|(((n as u64)&0xffff)<<16));
                         0x0000_0000_fee0_0900u64
                     }
+                    // Guest-owned MSRs: RDMSR must return the GUEST's value, not easyos's host
+                    // MSR (the old fallthrough corrupted FreeBSD, which read-modify-writes these
+                    // during per-CPU/EFER setup). EFER/GS_BASE/FS_BASE live in VMCS guest fields;
+                    // KERNEL_GS_BASE + the SYSCALL MSRs have no VMCS field and use our shadow.
+                    // Linux relies on the passthrough path below, so this only affects PVH.
+                    0xc0000080 => e::vcpu_vmread(slot, 0x2806), // EFER (guest field)
+                    0xc0000100 => e::vcpu_vmread(slot, 0x680e), // FS_BASE (guest field)
+                    0xc0000101 => e::vcpu_vmread(slot, 0x6810), // GS_BASE (guest field)
+                    0xc0000102 => unsafe { G_KGS },              // KERNEL_GS_BASE (shadow)
+                    0xc0000081 => unsafe { G_STAR },
+                    0xc0000082 => unsafe { G_LSTAR },
+                    0xc0000083 => unsafe { G_CSTAR },
+                    0xc0000084 => unsafe { G_FMASK },
                     _ => e::msr_read(msr),
                 };
                 e::vcpu_setgpr(slot, RAX, val & 0xffff_ffff);
@@ -1201,6 +1223,7 @@ pub extern "C" fn _start() -> ! {
                     0xc0000102 => { // KERNEL_GS_BASE: write the PHYSICAL MSR (no VMCS
                         // field). easyos never touches KERNEL_GS_BASE, so it persists
                         // across exits and the guest's swapgs sees the right value.
+                        unsafe { G_KGS = val; }
                         e::vcpu_setmsrshadow(slot, 1, val);
                         e::msr_write(0xc0000102, val);
                     }
@@ -1215,10 +1238,10 @@ pub extern "C" fn _start() -> ! {
                     // needs the hardware STAR, not just the entry-load list. Writing only
                     // the list left hardware STAR=0 -> SYSRET returned to garbage selectors
                     // -> #GP -> bad kernel stack -> task stack guard page.
-                    0xc0000081 => { e::vcpu_setmsrshadow(slot, 3, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+0+8) as *mut u64, val); } } } // STAR
-                    0xc0000082 => { e::vcpu_setmsrshadow(slot, 4, val); e::msr_write(0xc0000082, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+16+8) as *mut u64, val); } } } // LSTAR
-                    0xc0000083 => { e::vcpu_setmsrshadow(slot, 5, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+32+8) as *mut u64, val); } } } // CSTAR
-                    0xc0000084 => { e::vcpu_setmsrshadow(slot, 6, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+48+8) as *mut u64, val); } } } // FMASK
+                    0xc0000081 => { unsafe { G_STAR = val; } e::vcpu_setmsrshadow(slot, 3, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+0+8) as *mut u64, val); } } } // STAR
+                    0xc0000082 => { unsafe { G_LSTAR = val; } e::vcpu_setmsrshadow(slot, 4, val); e::msr_write(0xc0000082, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+16+8) as *mut u64, val); } } } // LSTAR
+                    0xc0000083 => { unsafe { G_CSTAR = val; } e::vcpu_setmsrshadow(slot, 5, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+32+8) as *mut u64, val); } } } // CSTAR
+                    0xc0000084 => { unsafe { G_FMASK = val; } e::vcpu_setmsrshadow(slot, 6, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+48+8) as *mut u64, val); } } } // FMASK
                     _ => {
                         // Other MSRs: emulate read-back only (writing host MSRs from a
                         // guest is unsafe and usually wrong). Store nothing for now.
