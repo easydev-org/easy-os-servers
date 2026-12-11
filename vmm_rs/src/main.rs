@@ -270,7 +270,7 @@ pub extern "C" fn _start() -> ! {
 
     let mut ok = true;
     ok &= e::vcpu_vmwrite(slot, CTL_PIN, pin as u64);
-    ok &= e::vcpu_vmwrite(slot, 0x482e, 0x2000); // preempt timer -> periodic tick
+    ok &= e::vcpu_vmwrite(slot, 0x482e, 0x1000000); // preempt timer
     ok &= e::vcpu_vmwrite(slot, CTL_PRIMARY, pri as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_SECONDARY, sec as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_EXIT, exi as u64);
@@ -380,7 +380,7 @@ pub extern "C" fn _start() -> ! {
     // End-to-end VT-x capability self-test (independent of Linux): a tiny 64-bit
     // guest that writes 'M' to COM1 (PIO), executes CPUID (forces a VM-exit we
     // handle), then HLT. Proves VM-entry + guest MMIO/PIO + VM-exit + VMRESUME.
-    const MECH_TEST: bool = true;
+    const MECH_TEST: bool = false;
     if MECH_TEST {
         // guest code at G_CODE (rgn GPA 0x8000):
         //   mov dx,0x3f8 ; mov al,'M' ; out dx,al      ; serial 'M'
@@ -402,7 +402,12 @@ pub extern "C" fn _start() -> ! {
         for (i,b) in g.iter().enumerate() { unsafe { core::ptr::write_volatile((rgn_va + G_CODE + i) as *mut u8, *b); } }
         ok &= e::vcpu_vmwrite(slot, GUEST_RIP, G_CODE as u64);
     } else {
-        ok &= e::vcpu_vmwrite(slot, GUEST_RIP, 0x3f26440u64); // LOW phys startup_64
+        // Firecracker vmlinux: entry address was stashed by the kernel at guest GPA 0x1000.
+        let entry = unsafe { core::ptr::read_volatile((rgn_va + 0x1000usize) as *const u64) };
+        ok &= e::vcpu_vmwrite(slot, GUEST_RIP, entry);
+        e::log(0xDE30u64 | ((entry & 0xffff) << 16));
+        e::log(0xDE31u64 | (((entry >> 16) & 0xffff) << 16));
+        e::log(0xDE32u64 | (((entry >> 32) & 0xffff) << 16));
     }
 
     if !ok {
@@ -444,6 +449,7 @@ pub extern "C" fn _start() -> ! {
     for _ in 0..300000 {
         let reason = e::vcpu_run(slot);
         n += 1;
+        if (n <= 6 || (n>=3000 && n<=3010)) { let rp = e::vcpu_vmread(slot,0x681e); e::log(0xC800u64|(((n as u64)&0xffff)<<16)); e::log(0xC801u64|((reason&0xffff)<<16)); e::log(0xC802u64|((rp&0xffff)<<16)); e::log(0xC803u64|(((rp>>16)&0xffff)<<16)); }
         if reason == 0xFFFF || reason == u64::MAX {
             e::log(0xDEB0u64 | ((reason & 0xffff) << 16)); // raw return (0xFFFF=VMFAIL)
             e::log(0xDEB2u64 | ((e::vcpu_exitinfo(slot, 0) & 0xffff) << 16)); // instr-err (last_exit_qual)
@@ -834,35 +840,16 @@ pub extern "C" fn _start() -> ! {
                 break;
             }
             52 => {
+                // Preemption-timer exit: rearm and sample the guest RIP to see where it is.
                 cnt_oth += 1;
-                if cnt_oth <= 30 { let rp = e::vcpu_vmread(slot, 0x681e); e::log(0xCC00u64 | ((rp & 0xffff) << 16)); e::log(0xCC01u64 | (((rp>>16)&0xffff)<<16)); e::log(0xCC02u64 | (((rp>>32)&0xffff)<<16)); e::log(0xCC03u64 | (((rp>>48)&0xffff)<<16)); }
-                // Periodic tick: inject IRQ0 (vector 0x20 after 8259 remap) if guest IF=1.
-                // Periodic timer tick (vector 0x20) so jiffies advances for
-                // time-based waits. Catch-all IDT gate makes a mis-vector harmless.
-                cnt_oth += 1;
-                cnt_oth += 1;
-                // LAPIC timer tick: inject the guest's LOCAL_TIMER_VECTOR (0xEC) so the
-                // clockevent/jiffies advance. Read the guest-set LVT timer to see if it
-                // is enabled/periodic; inject only when the guest has IF set.
-                let lvt = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x320) as *const u32) };
-                let armed = (lvt & (1 << 16)) != 0 || (lvt & (1 << 17)) != 0;
-                if (cnt_oth==3000 || cnt_oth==4000 || cnt_oth==6000 || cnt_oth==9000) { let rp=e::vcpu_vmread(slot,0x681e); e::log(0xCB60u64|((rp&0xffff)<<16)); e::log(0xCB61u64|(((rp>>16)&0xffff)<<16)); e::log(0xCB62u64|(((rp>>32)&0xffff)<<16)); }
-                if cnt_oth==3000 { e::log(0xCB50u64 | (((tsd_wr as u64)&0xffff) << 16)); let l2 = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x320) as *const u32) }; e::log(0xCB51u64 | (((l2 as u64)&0xffff) << 16)); e::log(0xCB52u64 | ((((l2 as u64)>>16)&0xffff) << 16)); e::log(0xCB53u64 | (((tick_cnt as u64)&0xffff) << 16)); }
-                if cnt_oth==100 || cnt_oth==2000 || cnt_oth==5000 { let t380 = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x380) as *const u32) }; e::log(0xCB40u64 | (((lvt as u64) & 0xffff) << 16)); e::log(0xCB41u64 | (((lvt as u64)>>16 & 0xffff) << 16)); e::log(0xCB42u64 | (((t380 as u64) & 0xffff) << 16)); }
-                if (cnt_oth & 0x1f) == 0 && cnt_oth < 600 { let jf = unsafe { core::ptr::read_volatile((rgn_va + 0x3a09a00usize) as *const u64) }; e::log(0xCB30u64 | ((jf & 0xffff) << 16)); e::log(0xCB31u64 | (((jf>>16)&0xffff)<<16)); e::log(0xCB32u64 | (((jf>>32)&0xffff)<<16)); }
-                if armed && (e::vcpu_vmread(slot, 0x6820) & 0x200) != 0 {
-                    e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | 0xEC);
-                    tick_cnt += 1;
+                if cnt_oth <= 20 || (cnt_oth % 3000) == 0 {
+                    let rp = e::vcpu_vmread(slot, 0x681e);
+                    e::log(0xC810u64 | (((cnt_oth as u64) & 0xffff) << 16));
+                    e::log(0xC811u64 | ((rp & 0xffff) << 16));
+                    e::log(0xC812u64 | (((rp >> 16) & 0xffff) << 16));
+                    e::log(0xC813u64 | (((rp >> 32) & 0xffff) << 16));
                 }
-                // Mark the timer as expired and set the in-service bit for 0xEC so
-                // Linux's apic_timer_interrupt does not treat it as spurious.
-                unsafe {
-                    core::ptr::write_volatile((rgn_va + 0x0FE03000 + 0x390) as *mut u32, 0);
-                    // ISR for vector 0xEC: reg 0x170, bit 12.
-                    let isr = core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x170) as *const u32);
-                    core::ptr::write_volatile((rgn_va + 0x0FE03000 + 0x170) as *mut u32, isr | (1 << 12));
-                }
-                e::vcpu_vmwrite(slot, 0x482e, 0x2000);
+                e::vcpu_vmwrite(slot, 0x482e, 0x1000000);
             }
             1 => {
                 // External interrupt exit: no emulated PIC delivered it; ignore and resume
