@@ -304,7 +304,7 @@ pub extern "C" fn _start() -> ! {
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
     // Preemption timer: Linux needs it (idle driver ticks); PVH must NOT use it during the
     // 32->64-bit transition (it livelocks the stub: every exit is the timer at the same RIP).
-    let pin = ctl(1 << 6, pin_msr); // preemption timer ON (PVH needs exits to drive LAPIC/PIT updates)
+    let pin = if pvh_early { ctl(0, pin_msr) } else { ctl(1 << 6, pin_msr) };
     let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
     let ent = ctl((1 << 9) | (1 << 15), entry_msr); // IA-32e
 
@@ -500,7 +500,6 @@ pub extern "C" fn _start() -> ! {
     e::vcpu_trapio(slot, 0x41, true);
     e::vcpu_trapio(slot, 0x42, true);
     e::vcpu_trapio(slot, 0x43, true);
-    if unsafe { PVH_MODE } { e::vcpu_trapio(slot, 0x61, true); }
     // NOTE: FS/GS/KERNEL_GS base MSRs stay INTERCEPTED. We keep the guest's values
     // in the Vcpu and the kernel loads/saves the physical KERNEL_GS_BASE around
     // vmx_enter so the guest's `swapgs` works without clobbering easyos's GS.
@@ -521,9 +520,6 @@ pub extern "C" fn _start() -> ! {
     let mut tsc_base = 0u64;
     let mut rtc_index = 0u8;
     let mut pit_divisor: u32 = 0x10000;
-    let mut pit_read_lo: u8 = 0; // last low byte written (MSB/LSB ordering)
-    let mut pit_tsc_at_prog: u64 = 0; // host TSC when the divisor was last (re)loaded
-    let mut pit_div_first: bool = true; // expecting LSB then MSB
     let mut pit_latch: u8 = 0; // 0=none, else channel mode for readback
     let mut pit_prog = false; // guest has programmed PIT channel 0 (IRQ0 timer)
     let mut io_log = 0u32;
@@ -565,36 +561,7 @@ pub extern "C" fn _start() -> ! {
         w32(0, 0);                   // version = 0 (even, stable)
     }
     let mut kc_tick = 0u32;
-    // ---- LAPIC timer model (FreeBSD DELAY/calibration) ----
-    // FreeBSD's DELAY() and TSC calibration read the LAPIC current-count (0x390) and expect it to
-    // count DOWN from the init-count (0x380) at a fixed, real rate. With a static count it measures
-    // a bogus TSC frequency (110-272 MHz) and panics "No usable event timer". Model it: the LAPIC
-    // counter decrements at LAPIC_BUS_HZ counts per real second, derived from the host TSC. Then a
-    // calibration that samples over real time sees a consistent rate.
-    let lapic_off: usize = 0x0FE03000;
-    let mut lapic_init_seen: u32 = 0;
-    let mut lapic_base_tsc: u64 = 0;
-    let lapic_bus_hz: u64 = 100_000_000; // 100 MHz LAPIC timer bus
-    let host_tsc_hz: u64 = 2_900_000_000;
-    let read_tsc = || -> u64 { let lo:u32; let hi:u32; unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); } ((hi as u64)<<32)|lo as u64 };
     for _ in 0..300000 {
-        if unsafe { PVH_MODE } {
-            let rd = |off: usize| -> u32 { unsafe { core::ptr::read_volatile((rgn_va + lapic_off + off) as *const u32) } };
-            let wr = |off: usize, v: u32| { unsafe { core::ptr::write_volatile((rgn_va + lapic_off + off) as *mut u32, v) } };
-            let init = rd(0x380);
-            let lvt = rd(0x320);
-            let periodic = (lvt & (1 << 17)) != 0;
-            if init != lapic_init_seen { lapic_init_seen = init; lapic_base_tsc = read_tsc(); }
-            if init != 0 {
-                let now = read_tsc();
-                let elapsed_lapic = (now.wrapping_sub(lapic_base_tsc) as u128 * lapic_bus_hz as u128 / host_tsc_hz as u128) as u64;
-                let initv = init as u64;
-                let count = if elapsed_lapic >= initv {
-                    if periodic { initv - (elapsed_lapic % initv) } else { 0 }
-                } else { initv - elapsed_lapic };
-                wr(0x390, count as u32);
-            }
-        }
         let reason = e::vcpu_run(slot);
         n += 1;
         unsafe { if KVMCLOCK_ON && (n % 8 == 0) { update_kvmclock(rgn_va, KVMCLOCK_GPA); } }
@@ -735,10 +702,6 @@ pub extern "C" fn _start() -> ! {
                     c &= !(1u32 << 26);
                     c &= !(1u32 << 27);
                     c &= !(1u32 << 28);
-                    // Force a single logical processor: EBX[23:16] = logical cpu count, EBX[31:24]
-                    // = initial APIC id. We expose ONE vCPU; if EBX claims more, FreeBSD/NetBSD try
-                    // SMP bring-up (AP trampoline + SIPI) that triple-faults with no LAPIC model.
-                    if unsafe { PVH_MODE } { b = (b & 0x0000_ffff) | (1u32 << 16); } // 1 logical CPU (PVH only)
                 }
                 if leaf == 1 { e::log(0xDB50u64|(((d as u64)&0xffff)<<16)); }
                 // Clear INVPCID (CPUID.7:0 EBX bit10): nested VMX here does not permit the
@@ -752,12 +715,6 @@ pub extern "C" fn _start() -> ! {
                 // detect_extended_topology() terminates instead of looping on our values.
                 if leaf == 0xb || leaf == 0x1f || leaf == 0x21 { a=0; b=0; c=0; d=0; }
                 if leaf == 0xd { a=0; b=0; c=0; d=0; } // no XSAVE state enumeration
-                // CPUID 0x15 (TSC / core-crystal ratio) and 0x16 (base frequency MHz): give
-                // the guest the AUTHORITATIVE ~2.9 GHz TSC frequency so it does not have to
-                // calibrate against an emulated timer (FreeBSD measured "TSC-low 110 MHz" and
-                // then panicked "No usable event timer found"). Nominal crystal 29 MHz x100 = 2.9G.
-                if leaf == 0x15 && unsafe { PVH_MODE } { e::log(0xDBC0u64); a = 1; b = 100; c = 29_000_000; d = 0; } // 29MHz * 100/1 = 2.9GHz
-                if leaf == 0x16 && unsafe { PVH_MODE } { e::log(0xDBC1u64); a = 2900; b = 2900; c = 100; d = 0; }      // base/max 2900 MHz
                 // Leaf 0x80000001 EDX bit27 = RDTSCP. Nested VMX here does not permit the
                 // RDTSCP instruction; the delay_tsc alternative patches rdtsc->rdtscp when
                 // the feature is advertised -> #UD. Mask it so plain rdtsc is used.
@@ -801,19 +758,9 @@ pub extern "C" fn _start() -> ! {
             31 => {
                 let msr = e::vcpu_getgpr(slot, RCX) as u32;
                 let val = match msr {
-                    0x10 => { // TSC
-                        if unsafe { PVH_MODE } {
-                            // PVH (FreeBSD/NetBSD): real host TSC so their TSC calibration is
-                            // against the true ~2.9 GHz rate.
-                            let lo: u32; let hi: u32;
-                            unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
-                            ((hi as u64) << 32) | lo as u64
-                        } else {
-                            // Linux: keep the synthetic advancing counter (its boot_params
-                            // lpj/tsc_early_khz are tuned to this; real TSC panics the idle task).
-                            tsc_base = tsc_base.wrapping_add(1000);
-                            tsc_base
-                        }
+                    0x10 => { // TSC: return an advancing counter so delay/time loops progress
+                        tsc_base = tsc_base.wrapping_add(1000);
+                        tsc_base
                     }
                     0x1b => { // IA32_APIC_BASE: report xAPIC enabled at 0xFEE00000
                         e::log(0xDB51u64|(((n as u64)&0xffff)<<16));
@@ -966,23 +913,6 @@ pub extern "C" fn _start() -> ! {
                 let cr3 = e::vcpu_vmread(slot, 0x6802);
                 let cr0 = e::vcpu_vmread(slot, 0x6800);
                 let rip = e::vcpu_vmread(slot, 0x681e);
-                // DIAG: dump the CR3 PML4[511] -> PDPT[510] -> PD[0..8] entries directly.
-                {
-                    let c = cr3 & !0xfffu64;
-                    let va = rip;
-                    let rdw = |g: u64| -> u64 { unsafe { core::ptr::read_volatile((rgn_va + (g as usize & 0x0fff_ffff)) as *const u64) } };
-                    let dump=|tag:u64,v:u64| { e::log(tag|((v&0xffff)<<16)); e::log(tag+1|(((v>>16)&0xffff)<<16)); e::log(tag+2|(((v>>32)&0xffff)<<16)); e::log(tag+3|(((v>>48)&0xffff)<<16)); };
-                    let i4=((va>>39)&0x1ff) as u64; let i3=((va>>30)&0x1ff) as u64;
-                    e::log(0xD060u64|((i4<<16))); e::log(0xD061u64|((i3<<16)));
-                    let e4=rdw(c+i4*8); dump(0xD050,e4);
-                    let pdpt= if e4&1!=0 { e4 & 0xf_ffff_ffff_f000 } else { 0 };
-                    let e3= if pdpt!=0 { rdw(pdpt+i3*8) } else {0}; dump(0xD054,e3);
-                    // If PDPTE is a 1G page, show its phys; else dump the PD[0..8].
-                    let c3 = if e3&1!=0 { e3 & 0xf_ffff_ffff_f000 } else {0};
-                    e::log(0xD062u64|(((e3&0x80!=0) as u64)<<16)); // PS(1G) bit
-                    let mut i=0u64;
-                    while i<9 { dump(0xD080+i*4, rdw(c3+i*8)); i+=1; }
-                }
                 e::log(0xDE91u64 | (((n as u64) & 0xffff) << 16));
                 e::log(0xE100u64 | ((cr3 & 0xffff) << 16)); e::log(0xE101 | (((cr3>>16)&0xffff)<<16)); e::log(0xE102 | (((cr3>>32)&0xffff)<<16));
                 e::log(0xE103u64 | ((cr0 & 0xffff) << 16));
@@ -1129,7 +1059,6 @@ pub extern "C" fn _start() -> ! {
                 let q = e::vcpu_exitinfo(slot, 0);
                 let is_in = (q & 0x1) != 0;
                 let port = ((q >> 16) & 0xffff) as u16;
-                if io_log < 250 { io_log += 1; e::log(0xBE00u64 | ((port as u64 & 0xffff)<<16)); e::log(0xBE01u64 | ((is_in as u64)<<16)); }
                 let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 1 } else { l } };
                 let rax = e::vcpu_getgpr(slot, 0);
                 // COM1 data port (0x3f8): emit the byte directly to easyos's serial.
@@ -1151,71 +1080,13 @@ pub extern "C" fn _start() -> ! {
                     pit_latch = ((rax >> 6) & 0x3) as u8; // 0 = channel 0 latch cmd
                     if ((rax >> 6) & 0x3) == 0 { pit_prog = true; }
                 } else if port == 0x40 && !is_in {
-                    if unsafe { PVH_MODE } {
-                        // PVH (FreeBSD): LSB-then-MSB divisor write; latch TSC on MSB for a
-                        // TSC-derived counter (DELAY/TSC calibration).
-                        let lo: u32; let hi: u32;
-                        unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
-                        let now_tsc = ((hi as u64)<<32)|lo as u64;
-                        if pit_div_first { pit_read_lo = (rax & 0xff) as u8; pit_div_first = false; }
-                        else {
-                            pit_divisor = (((rax & 0xff) as u32) << 8) | (pit_read_lo as u32);
-                            if pit_divisor == 0 { pit_divisor = 0x10000; }
-                            pit_div_first = true; pit_tsc_at_prog = now_tsc;
-                        }
-                    } else {
-                        // Linux: original behavior (keep last 16 bits written).
-                        pit_divisor = ((pit_divisor >> 8) | (((rax & 0xff) as u32) << 8)) & 0xffff;
-                        if pit_divisor == 0 { pit_divisor = 0x10000; }
-                    }
+                    // channel 0 divisor low/high byte (keep last 16 bits written)
+                    pit_divisor = ((pit_divisor >> 8) | (((rax & 0xff) as u32) << 8)) & 0xffff;
+                    if pit_divisor == 0 { pit_divisor = 0x10000; }
                 } else if port == 0x40 && is_in {
-                    let c: u64 = if unsafe { PVH_MODE } {
-                        // PVH: TSC-derived countdown.
-                        let lo: u32; let hi: u32;
-                        unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
-                        let now_tsc = ((hi as u64)<<32)|lo as u64;
-                        let elapsed_ticks = (now_tsc.wrapping_sub(pit_tsc_at_prog) as u128 * 1_193_182u128 / 2_900_000_000u128) as u64;
-                        let cnt = if pit_divisor == 0 { 0 } else { (pit_divisor as u64).wrapping_sub(elapsed_ticks % (pit_divisor as u64 + 1)) };
-                        cnt & 0xff
-                    } else {
-                        // Linux: original mid-range static value.
-                        ((pit_divisor as u64) >> 1) & 0xff
-                    };
+                    // return a mid-range countdown so the guest sees the timer running
+                    let c = ((pit_divisor as u64) >> 1) & 0xff;
                     let ne = (rax & !0xff) | c; e::vcpu_setgpr(slot, 0, ne);
-                }
-                // Channel 2 (0x42) + port B (0x61): FreeBSD's i8254_delay uses channel 2 gated
-                // by port B bit0, polling bit5 (OUT2). Emulate a TSC-driven channel-2 counter so
-                // DELAY() has correct duration (TSC calibration depends on it).
-                else if port == 0x42 && !is_in && unsafe { PVH_MODE } {
-                    let lo: u32; let hi: u32;
-                    unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
-                    let now_tsc = ((hi as u64)<<32)|lo as u64;
-                    if pit_div_first {
-                        pit_read_lo = (rax & 0xff) as u8; pit_div_first = false;
-                    } else {
-                        pit_divisor = (((rax & 0xff) as u32) << 8) | (pit_read_lo as u32);
-                        if pit_divisor == 0 { pit_divisor = 0x10000; }
-                        pit_div_first = true; pit_tsc_at_prog = now_tsc;
-                    }
-                } else if port == 0x42 && is_in && unsafe { PVH_MODE } {
-                    let lo: u32; let hi: u32;
-                    unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
-                    let now_tsc = ((hi as u64)<<32)|lo as u64;
-                    let elapsed = (now_tsc.wrapping_sub(pit_tsc_at_prog) as u128 * 1_193_182u128 / 2_900_000_000u128) as u64;
-                    let cnt = if pit_divisor == 0 { 0 } else { (pit_divisor as u64).wrapping_sub(elapsed % (pit_divisor as u64 + 1)) };
-                    let ne = (rax & !0xff) | (cnt & 0xff); e::vcpu_setgpr(slot, 0, ne);
-                } else if port == 0x61 && is_in && unsafe { PVH_MODE } {
-                    // Port B: bit5=OUT2 (channel-2 output). FreeBSD's i8254_delay polls bit5:
-                    // while OUT2 is 0 the delay is still running; it returns when OUT2 goes 1 at
-                    // terminal count. Returning 1 immediately made DELAY finish ~13x too early,
-                    // so TSC calibration measured ~229 MHz. Reflect the real channel-2 countdown.
-                    let lo: u32; let hi: u32;
-                    unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
-                    let now_tsc = ((hi as u64)<<32)|lo as u64;
-                    let elapsed = (now_tsc.wrapping_sub(pit_tsc_at_prog) as u128 * 1_193_182u128 / 2_900_000_000u128) as u64;
-                    let out2 = if pit_divisor == 0 || elapsed >= pit_divisor as u64 { 0x20u64 } else { 0 };
-                    let ne = (rax & !0x20) | out2;
-                    e::vcpu_setgpr(slot, 0, ne);
                 }
                 if port == 0x70 && !is_in {
                     rtc_index = (rax & 0xff) as u8;
