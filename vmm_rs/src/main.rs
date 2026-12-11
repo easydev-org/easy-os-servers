@@ -1011,6 +1011,22 @@ pub extern "C" fn _start() -> ! {
                         }
                     }
                 }
+                // Dump the raw walk: PML4E, PDPTE, PDE, PTE for rip.
+                {
+                    let i4=((rip>>39)&0x1ff) as usize; let i3=((rip>>30)&0x1ff) as usize;
+                    let i2=((rip>>21)&0x1ff) as usize; let i1=((rip>>12)&0x1ff) as usize;
+                    let e4=rdw(cr3 + (i4*8) as u64);
+                    e::log(0xD010u64|((e4&0xffff)<<16)); e::log(0xD011u64|(((e4>>16)&0xffff)<<16)); e::log(0xD012u64|(((e4>>32)&0xffff)<<16)); e::log(0xD013u64|(((e4>>48)&0xffff)<<16));
+                    e::log(0xD014u64|((i4 as u64)<<16));
+                    if e4&1!=0 {
+                        let e3=rdw((e4&0x000f_ffff_ffff_f000)+((i3*8) as u64));
+                        e::log(0xD015u64|((e3&0xffff)<<16)); e::log(0xD016u64|(((e3>>16)&0xffff)<<16)); e::log(0xD017u64|(((e3>>32)&0xffff)<<16)); e::log(0xD018u64|(((e3>>48)&0xffff)<<16));
+                        if e3&1!=0 && e3&0x80==0 {
+                            let e2=rdw((e3&0x000f_ffff_ffff_f000)+((i2*8) as u64));
+                            e::log(0xD019u64|((e2&0xffff)<<16)); e::log(0xD01Au64|(((e2>>16)&0xffff)<<16)); e::log(0xD01Bu64|(((e2>>32)&0xffff)<<16)); e::log(0xD01Cu64|(((e2>>48)&0xffff)<<16));
+                        }
+                    }
+                }
                 e::log(0xD000u64 | ((lk & 0xffff) << 16));
                 e::log(0xD001u64 | ((ph & 0xffff) << 16)); e::log(0xD002 | (((ph>>16)&0xffff)<<16)); e::log(0xD003 | (((ph>>32)&0xffff)<<16));
                 let mut w=0u64; if lk!=0 { for b in 0..8 { w |= (unsafe{core::ptr::read_volatile((rgn_va+(ph as usize & 0x0fffffff)+b) as *const u8)} as u64)<<(b*8);} }
