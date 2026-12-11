@@ -869,6 +869,14 @@ pub extern "C" fn _start() -> ! {
                         let cur = e::vcpu_vmread(slot, 0x2806);
                         let new = (cur & (1 << 10)) | (val & !(1u64 << 10));
                         e::vcpu_vmwrite(slot, 0x2806, new);
+                        // PVH long-mode entry: FreeBSD's pmap trampoline sets EFER.LME then enables
+                        // CR0.PG and does a far return to a 64-bit CS -- all with no VM-exit between.
+                        // Preemptively enable the VMX IA-32e entry control the instant LME is set so
+                        // the post-lret re-entry doesn't fail "invalid guest state" (triple fault).
+                        if unsafe { PVH_MODE } && (new & (1u64<<8)) != 0 {
+                            let entc = e::vcpu_vmread(slot, CTL_ENTRY);
+                            if entc & (1u64<<9) == 0 { e::vcpu_vmwrite(slot, CTL_ENTRY, entc | (1u64<<9)); }
+                        }
                     }
                     0xc0000101 => { // GS_BASE: VMCS guest field (hardware save/restore)
                         e::vcpu_vmwrite(slot, 0x6810, val);
