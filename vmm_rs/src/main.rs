@@ -426,22 +426,6 @@ pub extern "C" fn _start() -> ! {
             for k in 0..512usize { wr(rgn_va + L_PT + k*8, lapic_pte); }
             let ioapic_pte = (rgn_pa + L_SCRATCH_IO as u64) | EPT_R | EPT_W | EPT_X;
             for k in 0..512usize { wr(rgn_va + L_PT_IO + k*8, ioapic_pte); }
-            // virtio-mmio: map gpa 0xF0000000 to a READ-ONLY backing page. Reads (magic/version/id/
-            // features/config) come from the backing bytes we seed/update; WRITES trap (EPT W=0) to
-            // the device model so feature-select/status/queue are serviced and mirrored back here.
-            {
-                const L_PT_V: usize = 0x0FE06000;
-                const L_SCRATCH_V: usize = 0x0FE07000;
-                let base_v = 0xF0000000u64;
-                let pd_v = ((base_v >> 21) & 0x1ff) as usize;
-                wr(rgn_va + L_PD + pd_v*8, (rgn_pa + L_PT_V as u64) | EPT_R | EPT_W | EPT_X);
-                let vpte = (rgn_pa + L_SCRATCH_V as u64) | EPT_R; // READ-ONLY leaf -> writes trap
-                for k in 0..512usize { wr(rgn_va + L_PT_V + k*8, vpte); }
-                let vb2 = rgn_va + L_SCRATCH_V;
-                let ws = |off: usize, v: u32| unsafe { core::ptr::write_volatile((vb2+off) as *mut u32, v) };
-                ws(0x000, 0x74726976); ws(0x004, 2); ws(0x008, 2); ws(0x00c, 0x45415359);
-                ws(0x010, 0); // features low (sel=0)
-            }
             // Seed LAPIC registers: ID@0x20=0, VERSION@0x30=0x00170014, SVR@0xF0=0x1FF,
             // current-count@0x390. LVT timer@0x320, init-count@0x380, divide@0x3E0 are guest-written.
             let sb = rgn_va + L_SCRATCH;
@@ -1330,6 +1314,7 @@ pub extern "C" fn _start() -> ! {
                 let cr3v0 = e::vcpu_vmread(slot, 0x6802);
                 let vb = unsafe { VIRT_BASE };
                 if vb != 0 && gpa >= vb && gpa < vb + 0x1000 {
+                    if cnt_48 <= 120 { e::log(0xDEA8u64|(((gpa-vb) as u64 & 0xffff)<<16)); e::log(0xDEA9u64|(((n as u64)&0xffff)<<16)); }
                     if unsafe { handle_mmio_mov(rgn_va, slot, cr3v0, erip0, gpa) } { continue; }
                     // Undecodable form: advance RIP past the instruction (do NOT break -> freeze).
                     let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 3 } else { l } };
