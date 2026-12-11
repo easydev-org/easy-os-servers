@@ -1149,45 +1149,23 @@ pub extern "C" fn _start() -> ! {
                 e::vcpu_vmwrite(slot, 0x681e, rip + ilen as u64);
             }
             12 => { // HLT
-                e::log(0xDE02u64 | (12u64 << 16)); // VM-exit reason 12 (HLT) observed
-                e::log(0xDE90u64 | (((n as u64) & 0xffff) << 16));
-                // Dump 40 bytes AT rip (the instruction after hlt) + guest RSP/RBP
-                // to identify the halt/panic site.
-                for i in 0..10usize {
-                    let w = unsafe { core::ptr::read_volatile((rgn_va + rip as usize + i*4) as *const u32) };
-                    e::log((0xDC00u64 + i as u64) | ((w as u64 & 0xffff) << 16));
-                    e::log((0xDC20u64 + i as u64) | (((w as u64 >> 16) & 0xffff) << 16));
-                }
-                let rsp = e::vcpu_vmread(slot, 0x681c);
-                e::log(0xDC40u64 | ((rip & 0xffff) << 16));
-                e::log(0xDC41u64 | (((rip >> 16) & 0xffff) << 16));
-                e::log(0xDC42u64 | (((rip >> 32) & 0xffff) << 16));
-                e::log(0xDC43u64 | ((rsp & 0xffff) << 16));
-                e::log(0xDC44u64 | (((rsp >> 16) & 0xffff) << 16));
-                // Stack walk: dump 12 qwords at RSP (return addrs / panic args).
-                for i in 0..12usize {
-                    let w = unsafe { core::ptr::read_volatile((rgn_va + rsp as usize + i*8) as *const u64) };
-                    e::log((0xDF00u64 + i as u64) | ((w & 0xffff) << 16));
-                    e::log((0xDF20u64 + i as u64) | (((w >> 16) & 0xffff) << 16));
-                    e::log((0xDF40u64 + i as u64) | (((w >> 32) & 0xffff) << 16));
-                    e::log((0xDF60u64 + i as u64) | (((w >> 48) & 0xffff) << 16));
-                }
-                // HLT = guest idle (no work until an interrupt). Do NOT stop the VM: a real CPU
-                // halts until an interrupt wakes it. Inject the LAPIC timer vector (LVT, 0xec if
-                // armed; else the PIT/IRQ0) so the guest wakes, runs its tick handler, and either
-                // does work or HLTs again. This is what lets an idle guest make progress.
+                e::log(0xDE02u64 | (12u64 << 16));
+                // Treat HLT as a NO-OP: advance RIP past the 1-byte HLT and keep the guest
+                // RUNNABLE. Under nested VMX a real HLT puts the L1 vCPU into a halted state
+                // where our one-shot preemption timer does not fire, so the guest stops issuing
+                // VM-exits and freezes (observed: heartbeat n%50000 never reached). By making HLT
+                // a nop the guest busy-polls its idle loop instead, so the preemption timer keeps
+                // producing exits and we can deliver timer interrupts. Also drop a pending timer
+                // interrupt so an idle guest advances its jiffies.
                 {
-                    // Only inject if IF=1 (else the VM-entry interrupt is rejected -> reason 33).
+                    let lvt = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x320) as *const u32) };
+                    let vec = (lvt & 0xff) as u64;
+                    let wake = if vec >= 0x20 && vec < 0xff { vec } else { 0x20 };
                     let if_on = (e::vcpu_vmread(slot, 0x6820) & (1<<9)) != 0;
-                    if if_on {
-                        let lvt = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x320) as *const u32) };
-                        let vec = (lvt & 0xff) as u64;
-                        let wake = if vec >= 0x20 && vec < 0xff { vec } else { 0x20 };
-                        e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | wake);
-                    }
+                    if if_on { e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | wake); }
                 }
-                hlt = true; // record that we hit idle, but keep running
-                // do NOT break: continue the loop so the injected interrupt is delivered
+                e::vcpu_vmwrite(slot, 0x681e, rip + 1); // skip the HLT byte; stay runnable
+                hlt = true;
             }
             2 => { // triple fault
                 let cr3 = e::vcpu_vmread(slot, 0x6802);
