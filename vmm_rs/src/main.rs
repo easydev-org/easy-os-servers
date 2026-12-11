@@ -522,6 +522,7 @@ pub extern "C" fn _start() -> ! {
 
     let mut ok = true;
     ok &= e::vcpu_vmwrite(slot, CTL_PIN, pin as u64);
+    e::log(0xCB10u64 | ((pin as u64 & 0xffff)<<16)); // does bit6 survive capmsr? bit6=0x40
     ok &= e::vcpu_vmwrite(slot, 0x482e, 0x4000); // preempt timer
     ok &= e::vcpu_vmwrite(slot, CTL_PRIMARY, pri as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_SECONDARY, sec as u64);
