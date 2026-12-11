@@ -294,7 +294,7 @@ pub extern "C" fn _start() -> ! {
 
     // Execution controls WITHOUT EPT (nested KVM shadow-pages). HLT exiting +
     // ext-int exiting, 64-bit host & guest.
-    let mut pri = ctl((1 << 31) | (1 << 7), pri_msr); // 2nd + HLT (no IO bitmaps)
+    let mut pri = ctl((1 << 31) | (1 << 7) | (1 << 15), pri_msr); // 2nd + HLT + CR3-load exiting
     let sec = ctl((1 << 1) | (1 << 7), sec_msr);        // enable EPT + unrestricted guest (32-bit prot, PG=0)
     let sec = (sec | must_be_set(sec_msr)) & may_be_set(sec_msr);
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
@@ -379,8 +379,8 @@ pub extern "C" fn _start() -> ! {
     // working KVM reports CR0=0x80000021 (note bit5). 0x21 low bits = PE|NE.
     let cr0v = 0x8000_0021u64; // PE|NE|PG
     ok &= e::vcpu_vmwrite(slot, GUEST_CR0, cr0v);
-    ok &= e::vcpu_vmwrite(slot, CTL_CR0_MASK, 0);
-    ok &= e::vcpu_vmwrite(slot, CTL_CR0_SHADOW, 0);
+    ok &= e::vcpu_vmwrite(slot, CTL_CR0_MASK, 1u64 << 31); // host-own CR0.PG -> every PG toggle exits
+    ok &= e::vcpu_vmwrite(slot, CTL_CR0_SHADOW, cr0v); // read-shadow = current CR0
     // CR4: PAE (bit5, long mode) + VMXE (bit13). Under nested KVM the L2 guest is
     // itself in VMX operation, and nested_guest_cr4_valid requires
     // VMXON_CR4_ALWAYSON = X86_CR4_VMXE (bit13) to be SET. Omitting VMXE is exactly
