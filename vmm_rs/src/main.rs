@@ -1477,6 +1477,13 @@ pub extern "C" fn _start() -> ! {
                 let vb = unsafe { VIRT_BASE };
                 if vb != 0 && gpa >= vb && gpa < vb + 0x1000 {
                     if unsafe { handle_mmio_mov(rgn_va, slot, cr3v, erip, gpa) } { continue; }
+                    // Undecodable MMIO MOV: do NOT break (that freezes the guest in a probe loop).
+                    // Advance RIP past the faulting instruction (VM-exit instr length) and leave RDX:RAX
+                    // unchanged; the virtio driver then reads whatever the backing/prev value held.
+                    let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 3 } else { l } };
+                    e::vcpu_vmwrite(slot, 0x681e, erip + ilen);
+                    if n < 200 { e::log(0xBD02u64|(((gpa-vb) as u64 & 0xffff)<<16)); }
+                    continue;
                 }
                 let q = e::vcpu_vmread(slot, 0x6400);
                 e::log(0xA000u64 | ((gpa & 0xffff) << 16)); e::log(0xA001 | (((gpa>>16)&0xffff)<<16)); e::log(0xA002 | (((gpa>>32)&0xffff)<<16));
