@@ -292,7 +292,7 @@ pub extern "C" fn _start() -> ! {
 
     let mut ok = true;
     ok &= e::vcpu_vmwrite(slot, CTL_PIN, pin as u64);
-    ok &= e::vcpu_vmwrite(slot, 0x482e, 0x4000); // preempt timer (sample)
+    ok &= e::vcpu_vmwrite(slot, 0x482e, 0x180); // preempt timer: fine sampling
     ok &= e::vcpu_vmwrite(slot, CTL_PRIMARY, pri as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_SECONDARY, sec as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_EXIT, exi as u64);
@@ -977,6 +977,16 @@ pub extern "C" fn _start() -> ! {
             52 => {
                 // Preemption-timer exit: rearm and sample the guest RIP to see where it is.
                 cnt_oth += 1;
+                {
+                    let rp = e::vcpu_vmread(slot, 0x681e);
+                    let rs = e::vcpu_vmread(slot, 0x681c);
+                    let cs = e::vcpu_vmread(slot, 0x0802) & 0xffff;
+                    e::log(0xF600u64|(((n as u64)&0xffff)<<16));
+                    e::log(0xF601u64|((cs&0xffff)<<16));
+                    e::log(0xF602u64|((rp&0xffff)<<16)); e::log(0xF603u64|(((rp>>16)&0xffff)<<16));
+                    e::log(0xF604u64|(((rp>>32)&0xffff)<<16)); e::log(0xF605u64|(((rp>>48)&0xffff)<<16));
+                    e::log(0xF606u64|((rs&0xffff)<<16)); e::log(0xF607u64|(((rs>>16)&0xffff)<<16));
+                }
                 if cnt_oth % 1500 == 0 {
                     // Dump the tail of the exit ring so we see the last real activity
                     // before the guest went into a pure-timer spin (dead/stuck).
@@ -1001,7 +1011,7 @@ pub extern "C" fn _start() -> ! {
                     e::log(0xC812u64 | (((rp >> 16) & 0xffff) << 16));
                     e::log(0xC813u64 | (((rp >> 32) & 0xffff) << 16));
                 }
-                e::vcpu_vmwrite(slot, 0x482e, 0x4000);
+                e::vcpu_vmwrite(slot, 0x482e, 0x180);
             }
             1 => {
                 // External interrupt exit: no emulated PIC delivered it; ignore and resume
