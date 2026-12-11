@@ -97,6 +97,7 @@ unsafe fn gva_to_gpa(rgn_va: usize, cr3: u64, va: u64) -> u64 {
 }
 
 static mut MSR_LIST_VA: u64 = 0;
+static mut TSC_DEADLINE: u64 = 0;
 static mut MSR_LIST_PA: u64 = 0;
 fn must_be_set(v: u64) -> u32 { v as u32 }
 fn may_be_set(v: u64) -> u32 { (v >> 32) as u32 }
@@ -637,7 +638,15 @@ pub extern "C" fn _start() -> ! {
                 let msrw = e::vcpu_getgpr(slot, RCX) as u32;
 
                 if msrw==0xc0000081||msrw==0xc0000082||msrw==0xc0000084 { e::log(0xCB91u64 | (((n as u64)&0xffff) << 16)); e::log(0xCB92u64 | (((msrw as u64)&0xffff) << 16)); }
-                if msrw == 0x6e0 { tsd_wr += 1; }
+                if msrw == 0x6e0 {
+                    tsd_wr += 1;
+                    let dl = (e::vcpu_getgpr(slot, RAX) & 0xffff_ffff) | ((e::vcpu_getgpr(slot, RDX) & 0xffff_ffff) << 32);
+                    unsafe { TSC_DEADLINE = dl; }
+                    let lvt = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x320) as *const u32) };
+                    e::log(0xDD00u64|(((n as u64)&0xffff)<<16));
+                    e::log(0xDD01u64|((lvt as u64 & 0xffff)<<16));
+                    e::log(0xDD02u64|(((lvt as u64>>16)&0xffff)<<16));
+                }
                 if msrw == 0xc0000082 || msrw == 0xc0000081 || msrw == 0xc0000084 { e::log(0xCB90u64 | (((msrw as u64) & 0xffff) << 16)); }
                 // WRMSR: index=ECX, value=EAX:EDX. EFER -> VMCS guest EFER (keep LMA);
                 // GS/FS/KERNEL_GS base -> VMCS guest fields; others emulated (no host write).
