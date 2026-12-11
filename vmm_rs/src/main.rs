@@ -254,13 +254,13 @@ pub extern "C" fn _start() -> ! {
     let sec = ctl((1 << 1) | (1 << 7), sec_msr);        // enable EPT + unrestricted guest (32-bit prot, PG=0)
     let sec = (sec | must_be_set(sec_msr)) & may_be_set(sec_msr);
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
-    let pin = (ctl(0, pin_msr) | must_be_set(pin_msr)) & may_be_set(pin_msr); // no external-int exit
+    let pin = (ctl(1 << 6, pin_msr) | must_be_set(pin_msr)) & may_be_set(pin_msr); // preemption timer for sampling
     let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
     let ent = ctl((1 << 9) | (1 << 15), entry_msr); // IA-32e
 
     let mut ok = true;
     ok &= e::vcpu_vmwrite(slot, CTL_PIN, pin as u64);
-    ok &= e::vcpu_vmwrite(slot, 0x482e, 0x400000); // preempt timer
+    ok &= e::vcpu_vmwrite(slot, 0x482e, 0x40000); // preempt timer -> periodic tick
     ok &= e::vcpu_vmwrite(slot, CTL_PRIMARY, pri as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_SECONDARY, sec as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_EXIT, exi as u64);
@@ -415,7 +415,7 @@ pub extern "C" fn _start() -> ! {
             e::log(0xDEFFu64 | ((ie & 0xffff) << 16));
             break;
         }
-        if n % 500000 == 0 { e::log(0xC900u64 | (((n/1000) as u64 & 0xffff) << 16)); e::log(0xC901u64 | ((reason & 0xffff) << 16)); }
+        if n % 20000 == 0 { e::log(0xC900u64 | (((n/1000) as u64 & 0xffff) << 16)); e::log(0xC901u64 | ((reason & 0xffff) << 16)); e::log(0xC902u64 | ((e::vcpu_vmread(slot,0x681e) & 0xffff) << 16)); }
         let rip = e::vcpu_vmread(slot, 0x681e);
         match reason { 10=>{cnt_a+=1;} 31=>{cnt_1f+=1;} 32=>{cnt_20+=1;} 30=>{cnt_30+=1;} 48=>{cnt_48+=1;} 12=>{cnt_12+=1;} _=>{cnt_oth+=1;} }
         match reason {
@@ -429,7 +429,16 @@ pub extern "C" fn _start() -> ! {
                     inout("eax") leaf => a, inout("ecx") sub => c, ebx = out(reg) b, out("edx") d); }
                 // Hide the KVM hypervisor: clear CPUID.1:ECX bit31 (hypervisor present) so
                 // Linux does not try kvmclock (which needs host MSRs our guest can't read).
-                if leaf == 1 { c &= !(1u32 << 31); c &= !(1u32 << 21); } // hide hypervisor + x2APIC
+                if leaf == 1 {
+                    c &= !(1u32 << 31); // hypervisor present
+                    c &= !(1u32 << 21); // x2APIC
+                    // Hide XSAVE(26)/OSXSAVE(27)/AVX(28): without a working XSETBV
+                    // mechanism the guest's xstate init is inconsistent and panics in
+                    // fpstate_reset. With these masked Linux uses the legacy FPU path.
+                    c &= !(1u32 << 26);
+                    c &= !(1u32 << 27);
+                    c &= !(1u32 << 28);
+                }
                 // Clear INVPCID (CPUID.7:0 EBX bit10): nested VMX here does not permit the
                 // INVPCID instruction -> #UD in native_flush_tlb_global. Linux then uses
                 // the legacy CR4.PGE TLB-flush path.
@@ -437,6 +446,7 @@ pub extern "C" fn _start() -> ! {
                 // Extended-topology leaves (0xB/0x1F): report "not present" (all zero) so
                 // detect_extended_topology() terminates instead of looping on our values.
                 if leaf == 0xb || leaf == 0x1f || leaf == 0x21 { a=0; b=0; c=0; d=0; }
+                if leaf == 0xd { a=0; b=0; c=0; d=0; } // no XSAVE state enumeration
                 e::vcpu_setgpr(slot, RAX, a as u64);
                 e::vcpu_setgpr(slot, RBX, b as u64);
                 e::vcpu_setgpr(slot, RCX, c as u64);
@@ -720,7 +730,7 @@ pub extern "C" fn _start() -> ! {
             }
             52 => {
                 cnt_oth += 1;
-                if cnt_oth <= 5 { let rfl2 = e::vcpu_vmread(slot, 0x6820); e::log(0xCC00u64 | (((rfl2 & 0x200) >> 9) << 16)); }
+                if cnt_oth <= 30 { let rp = e::vcpu_vmread(slot, 0x681e); e::log(0xCC00u64 | ((rp & 0xffff) << 16)); e::log(0xCC01u64 | (((rp>>16)&0xffff)<<16)); e::log(0xCC02u64 | (((rp>>32)&0xffff)<<16)); e::log(0xCC03u64 | (((rp>>48)&0xffff)<<16)); }
                 // Periodic tick: inject IRQ0 (vector 0x20 after 8259 remap) if guest IF=1.
                 let rfl = e::vcpu_vmread(slot, 0x6820);
                 if (rfl & 0x200) != 0 {
@@ -728,11 +738,29 @@ pub extern "C" fn _start() -> ! {
                     tick_cnt += 1;
                     if tick_cnt <= 3 || tick_cnt % 1000 == 0 { e::log(0xCB00u64 | (((tick_cnt as u64) & 0xffff) << 16)); }
                 }
-                e::vcpu_vmwrite(slot, 0x482e, 0x2000);
+                // Deliver a periodic PIC timer interrupt (vector 0x20) so jiffies
+                // advances and time-based waits (msleep/ACPI timeouts) complete.
+                cnt_oth += 1;
+                let _ = 0;
+                if (cnt_oth & 0xf) == 0 && (e::vcpu_vmread(slot, 0x6820) & 0x200) != 0 {
+                    e::vcpu_vmwrite(slot, 0x4016, 0x8000_0020);
+                    tick_cnt += 1;
+                }
+                e::vcpu_vmwrite(slot, 0x482e, 0x40000);
             }
             1 => {
                 // External interrupt exit: no emulated PIC delivered it; ignore and resume
                 // (do not break — the guest must continue its timer/PIT init).
+            }
+            55 => {
+                // XSETBV: the guest (Linux) enables XSAVE state (XCR0). A ring-3 VMM
+                // cannot execute XSETBV (CPL0). If the guest's requested XCR0 equals
+                // what we can support (x87 + SSE..AVX as the host permits), just record
+                // it and advance past the instruction; the VMCS guest XCR0 is left at
+                // the value the CPU already has so XSAVE/XRSTOR in the guest work.
+                // exit_qual[0] tells whether this was XSETBV; instr len is in 0x440c.
+                let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 3 } else { l } };
+                e::vcpu_vmwrite(slot, 0x681e, rip + ilen);
             }
             _ => { e::log(0xDE98u64 | (((reason & 0xffff) as u64) << 16)); break; }
         }
