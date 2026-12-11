@@ -983,15 +983,9 @@ pub extern "C" fn _start() -> ! {
                     // Read the guest's LAPIC LVT timer vector (it programs the fake
                     // APIC MMIO scratch at 0x0FE03000+0x320). If the guest armed the
                     // APIC timer with a valid vector, deliver it so jiffies advance.
-                    // Timer tick: the guest never arms a hardware timer before its early
-                    // initcall phase (no PIT / no TSC-deadline / LVT=0), so its jiffies clock
-                    // freezes at hung_task and every timed wait stalls. Deliver a periodic IRQ0
-                    // (vector 0x20) — but only after the guest's IDT is installed (n past the
-                    // decompressor) and gently (every 64 preempt exits), since injecting during
-                    // early boot corrupts the half-built IDT.
-                    if n > 8000 && (cnt_oth % 64) == 0 {
-                        e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | 0x20);
-                    }
+                    // No synthetic timer injection: delivering an unprepared vector (the guest
+                    // has not installed its IDT entry / is IF=0 during initcalls) wedges it at
+                    // hung_task. The guest must arm its own timer; we only observe.
                     let lvt = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x320) as *const u32) };
                     if cnt_oth % 2000 == 0 {
                         e::log(0xDE79u64|(((cnt_oth as u64)&0xffff)<<16));
