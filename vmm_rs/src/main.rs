@@ -345,6 +345,8 @@ pub extern "C" fn _start() -> ! {
             e::log(0xDEA1u64 | (((vb>>16) & 0xffff) << 16));
             e::log(0xDEA2u64 | ((sec & 0xffff) << 16));
             e::log(0xDEA3u64 | (((DISK_VA as u64) & 0xffff) << 16));
+                e::log(0xDEA6u64 | ((((DISK_VA as u64)>>16) & 0xffff) << 16));
+                e::log(0xDEA7u64 | ((((DISK_VA as u64)>>32) & 0xffff) << 16));
         }
     }
 
