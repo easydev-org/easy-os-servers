@@ -76,7 +76,6 @@ const UP: u64 = 0xDE00;
 const FAIL: u64 = 0xDEFF;
 const ENTERED: u64 = 0xDE01;
 
-static mut MSR_LIST_VA: u64 = 0;
 fn must_be_set(v: u64) -> u32 { v as u32 }
 fn may_be_set(v: u64) -> u32 { (v >> 32) as u32 }
 fn ctl(desired: u32, msr: u64) -> u32 { (desired | must_be_set(msr)) & may_be_set(msr) }
@@ -117,10 +116,6 @@ pub extern "C" fn _start() -> ! {
     };
     let rgn_pa = e::region_phys(rgn_slot);
     if rgn_pa == 0 || rgn_pa == u64::MAX { e::log(FAIL | (2 << 16)); e::exit(1); }
-    // Boot mode at guest GPA 0x1008: 0=64-bit long mode (default), 1=32-bit
-    // protected (unikraft/wasm), 2=64-bit direct (Linux vmlinux already staged).
-    let raw_mode = unsafe { core::ptr::read_volatile((rgn_va + 0x1008usize) as *const u8) };
-    let boot_mode: u8 = if raw_mode == 1 { 1 } else { 0 };
 
 
     // Fixed-offset layout within the region.
@@ -271,7 +266,7 @@ pub extern "C" fn _start() -> ! {
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
     let pin = (ctl(1 << 6, pin_msr) | must_be_set(pin_msr)) & may_be_set(pin_msr); // preemption timer for sampling
     let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
-    let ent = if boot_mode == 1 { ctl(1 << 15, entry_msr) } else { ctl((1 << 9) | (1 << 15), entry_msr) }; // IA-32e only for 64-bit
+    let ent = ctl((1 << 9) | (1 << 15), entry_msr); // IA-32e
 
     let mut ok = true;
     ok &= e::vcpu_vmwrite(slot, CTL_PIN, pin as u64);
@@ -279,34 +274,6 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, CTL_PRIMARY, pri as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_SECONDARY, sec as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_EXIT, exi as u64);
-
-    // ---- VMCS MSR-load list: hardware-load guest STAR/LSTAR/CSTAR/FMASK on entry ----
-    {
-        const ML: usize = 0x0FF10000;
-        let ml_va = rgn_va + ML;
-        let ml_pa = rgn_pa + ML as u64;
-        let msrs: [u32;4] = [0xc0000081, 0xc0000082, 0xc0000083, 0xc0000084];
-        for (i,&m) in msrs.iter().enumerate() {
-            let e = ml_va + i*16;
-            unsafe {
-                core::ptr::write_unaligned(e as *mut u32, m);
-                core::ptr::write_unaligned((e+4) as *mut u32, 0);
-                core::ptr::write_unaligned((e+8) as *mut u64, 0);
-            }
-        }
-        // NOTE: enabling the list regressed early boot (loading STAR/LSTAR=0 before
-        // the guest sets them, and the list page is inside guest RAM). Kept the
-        // scaffolding but DISABLED until the list page is placed outside EPT.
-        const ENABLE_MSR_LIST: bool = false;
-        if ENABLE_MSR_LIST {
-            e::vcpu_vmwrite(slot, 0x401a, 4);        // ENTRY_MSR_LOAD_COUNT
-            e::vcpu_vmwrite(slot, 0x401c, ml_pa);    // ENTRY_MSR_LOAD_ADDR
-            let ent2 = e::vcpu_vmread(slot, CTL_ENTRY) | (1 << 13);
-            e::vcpu_vmwrite(slot, CTL_ENTRY, ent2);
-            unsafe { MSR_LIST_VA = ml_va as u64; }
-        }
-        let _ = (ml_va, ml_pa);
-    }
     ok &= e::vcpu_vmwrite(slot, CTL_ENTRY, ent as u64);
     // EPTP: EPT PML4 physical | (WB memory type 6) | (walk length 3) = bits 3-5=3.
     let eptp = (rgn_pa + EPT_PML4 as u64) | (3 << 3) | (6 << 0);
@@ -314,8 +281,7 @@ pub extern "C" fn _start() -> ! {
 
     // Guest 64-bit long mode, flat segments.
     let ar_data: u64 = 0xC093;
-    let mut ar_code: u64 = 0xA09B; // 64-bit L
-    if boot_mode == 1 { ar_code = 0xC09B; } // 32-bit code (DPL0) for unikraft/wasm
+    let ar_code: u64 = 0xA09B; // 64-bit L
     ok &= e::vcpu_vmwrite(slot, GUEST_CS_LIMIT, 0xFFFF_FFFF);
     ok &= e::vcpu_vmwrite(slot, GUEST_DS_LIMIT, 0xFFFF_FFFF);
     ok &= e::vcpu_vmwrite(slot, GUEST_ES_LIMIT, 0xFFFF_FFFF);
@@ -372,7 +338,7 @@ pub extern "C" fn _start() -> ! {
     // CR0 = PE(bit0) | NE(bit5) | PG(bit31). NE is REQUIRED by VMX (guest CR0.NE
     // must be 1) — omitting it is "invalid guest state" -> reason 33. The inner
     // working KVM reports CR0=0x80000021 (note bit5). 0x21 low bits = PE|NE.
-    let cr0v = if boot_mode == 1 { 0x0000_0021u64 } else { 0x8000_0021u64 }; // 32-bit: PE|NE (no PG)
+    let cr0v = 0x8000_0021u64; // PE|NE|PG
     ok &= e::vcpu_vmwrite(slot, GUEST_CR0, cr0v);
     ok &= e::vcpu_vmwrite(slot, CTL_CR0_MASK, 0);
     ok &= e::vcpu_vmwrite(slot, CTL_CR0_SHADOW, 0);
@@ -380,7 +346,7 @@ pub extern "C" fn _start() -> ! {
     // itself in VMX operation, and nested_guest_cr4_valid requires
     // VMXON_CR4_ALWAYSON = X86_CR4_VMXE (bit13) to be SET. Omitting VMXE is exactly
     // what caused reason 33 (kvm_nested_vmenter_failed: !nested_guest_cr4_valid).
-    let cr4v = if boot_mode == 1 { (1u64 << 13) } else { (1u64 << 5) | (1u64 << 13) }; // 32-bit: VMXE only
+    let cr4v = (1u64 << 5) | (1u64 << 13); // PAE|VMXE
     ok &= e::vcpu_vmwrite(slot, GUEST_CR4, cr4v);
     // Nested KVM requires L2's CR4.VMXE (bit13) to be permanently set
     // (nested_guest_cr4_valid). Linux's own CR4 writes (e.g. `and 0x1060; mov cr4`)
@@ -398,7 +364,7 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, 0x4004, exc_bitmap as u64); // CTL_EXCEPTION_BITMAP
     // EFER: LME=1 and LMA=1. With the "IA-32e mode guest" entry control set, the
     // guest-state EFER.LMA must be 1 (SDM 26.3.1.4) — LMA=0 is invalid guest state.
-    if boot_mode == 1 { ok &= e::vcpu_vmwrite(slot, 0x2806, 0); } else { ok &= e::vcpu_vmwrite(slot, 0x2806, (1u64<<8)|(1u64<<10)); } // 32-bit: EFER=0
+    ok &= e::vcpu_vmwrite(slot, 0x2806, (1u64<<8)|(1u64<<10)); // LME|LMA
     // GUEST_IA32_PAT: the architectural default. KVM always sets this; leaving it 0
     // is an invalid PAT value and can fail VM-entry when PAT is loaded/used.
     ok &= e::vcpu_vmwrite(slot, 0x2804, 0x0007_0406_0007_0406);
@@ -469,7 +435,6 @@ pub extern "C" fn _start() -> ! {
     // GPR indices (Intel order used by the get/set syscalls):
     const RAX: u64 = 0; const RCX: u64 = 1; const RDX: u64 = 2; const RBX: u64 = 3;
     let mut n = 0u32;
-    let mut mb_set = false;
     let mut spin_log = 0u64;
     let mut tsc_base = 0u64;
     let mut rtc_index = 0u8;
@@ -487,18 +452,6 @@ pub extern "C" fn _start() -> ! {
     for _ in 0..300000 {
         let reason = e::vcpu_run(slot);
         n += 1;
-        // Multiboot boot hand-off for 32-bit guests (unikraft): at the first exit
-        // set EAX=0x2badb002 and EBX=multiboot info pointer, so unikraft's _start
-        // takes the multiboot path instead of the `cli; hlt` loop.
-        if boot_mode == 1 && !mb_set {
-            mb_set = true;
-            e::vcpu_setgpr(slot, RAX, 0x2badb002);
-            // Minimal multiboot info at GPA 0x9000: flags=0 (no mem/cmdline), so
-            // unikraft proceeds with defaults. (A richer info can be added later.)
-            unsafe { core::ptr::write_bytes((rgn_va + 0x9000) as *mut u8, 0, 0x100); }
-            e::vcpu_setgpr(slot, RBX, 0x9000);
-            continue;
-        }
         if n <= 40 { e::log(0xC700u64 | (((n as u64) & 0xffff) << 16)); e::log(0xC701u64 | ((reason & 0xffff) << 16)); }
         if (n <= 6 || (n>=3000 && n<=3010)) { let rp = e::vcpu_vmread(slot,0x681e); e::log(0xC800u64|(((n as u64)&0xffff)<<16)); e::log(0xC801u64|((reason&0xffff)<<16)); e::log(0xC802u64|((rp&0xffff)<<16)); e::log(0xC803u64|(((rp>>16)&0xffff)<<16)); }
         if reason == 0xFFFF || reason == u64::MAX {
@@ -645,10 +598,10 @@ pub extern "C" fn _start() -> ! {
                     }
                     // syscall MSRs: the guest owns the hardware ones (easyos userland
                     // enters via int 0x80, not syscall, so host LSTAR/STAR are unused).
-                    0xc0000081 => { e::vcpu_setmsrshadow(slot, 3, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+8) as *mut u64, val); } } } // STAR
-                    0xc0000082 => { e::vcpu_setmsrshadow(slot, 4, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+16+8) as *mut u64, val); } } } // LSTAR
-                    0xc0000083 => { e::vcpu_setmsrshadow(slot, 5, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+32+8) as *mut u64, val); } } } // CSTAR
-                    0xc0000084 => { e::vcpu_setmsrshadow(slot, 6, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+48+8) as *mut u64, val); } } } // FMASK
+                    0xc0000081 => { e::vcpu_setmsrshadow(slot, 3, val); } // STAR
+                    0xc0000082 => { e::vcpu_setmsrshadow(slot, 4, val); } // LSTAR
+                    0xc0000083 => { e::vcpu_setmsrshadow(slot, 5, val); } // CSTAR
+                    0xc0000084 => { e::vcpu_setmsrshadow(slot, 6, val); } // FMASK
                     _ => {
                         // Other MSRs: emulate read-back only (writing host MSRs from a
                         // guest is unsafe and usually wrong). Store nothing for now.
