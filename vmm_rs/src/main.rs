@@ -295,7 +295,7 @@ pub extern "C" fn _start() -> ! {
 
     // Execution controls WITHOUT EPT (nested KVM shadow-pages). HLT exiting +
     // ext-int exiting, 64-bit host & guest.
-    let mut pri = ctl((1 << 31) | (1 << 7), pri_msr); // 2nd + HLT (CR3-load exiting set in PVH mode only)
+    let mut pri = ctl((1 << 31) | (1 << 7) | (1 << 15), pri_msr); // 2nd + HLT + CR3-load exiting (all modes)
     let sec = ctl((1 << 1) | (1 << 7), sec_msr);        // enable EPT + unrestricted guest (32-bit prot, PG=0)
     let sec = (sec | must_be_set(sec_msr)) & may_be_set(sec_msr);
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
@@ -415,11 +415,6 @@ pub extern "C" fn _start() -> ! {
     let pvh32 = mode_byte == 1;
     if pvh32 {
         unsafe { PVH_MODE = true; }
-        // Enable CR3-load exiting for the 32->64-bit transition: the guest writes CR3 with its
-        // own page tables; we must apply it to the VMCS (else entry reloads a stale CR3 and the
-        // guest faults). Linux doesn't need this (already has its CR3 in the VMCS).
-        let p = e::vcpu_vmread(slot, 0x4002) | (1 << 15);
-        ok &= e::vcpu_vmwrite(slot, 0x4002, p);
         let si = unsafe { core::ptr::read_volatile((rgn_va + 0x1010usize) as *const u64) };
         // CR0 = PE|NE (no PG). CR4 = VMXE only (no PAE). EFER = 0 (no LME/LMA).
         ok &= e::vcpu_vmwrite(slot, GUEST_CR0, 0x31); // PE|ET|NE (match easyemu PVH: PE|ET; NE for VMX)
@@ -861,7 +856,7 @@ pub extern "C" fn _start() -> ! {
                     let val = e::vcpu_getgpr(slot, reg);
                     match cr {
                         0 if unsafe { PVH_MODE } => { e::vcpu_vmwrite(slot, 0x6800, val | 0x10); }
-                        3 if unsafe { PVH_MODE } => { e::vcpu_vmwrite(slot, 0x6802, val); }
+                        3 => { e::vcpu_vmwrite(slot, 0x6802, val); } // CR3 always (VMCS must reflect it)
                         4 => { e::vcpu_vmwrite(slot, 0x6804, val | (1u64 << 13)); }
                         _ => {}
                     }
