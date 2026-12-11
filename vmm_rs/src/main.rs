@@ -565,6 +565,23 @@ pub extern "C" fn _start() -> ! {
                 e::log(0xB10Fu64|(((tos>>32)&0xffff)<<16)); e::log(0xB110u64|(((tos>>48)&0xffff)<<16));
             }
         }
+        if n>=43400 && n<=43600 && n%20==0 {
+            unsafe {
+                if MSR_LIST_VA!=0 {
+                    let s4 = core::ptr::read_unaligned((MSR_LIST_VA+64+8) as *const u64);
+                    let s5 = core::ptr::read_unaligned((MSR_LIST_VA+80+8) as *const u64);
+                    let cs = e::vcpu_vmread(slot, 0x0802) & 0xffff;
+                    let gsv = e::vcpu_vmread(slot, 0x6810);
+                    e::log(0xC600u64|(((n as u64)&0xffff)<<16));
+                    e::log(0xC601u64|((cs&0xffff)<<16));
+                    e::log(0xC602u64|((s4&0xffff)<<16)); e::log(0xC603u64|(((s4>>16)&0xffff)<<16));
+                    e::log(0xC604u64|(((s4>>32)&0xffff)<<16)); e::log(0xC605u64|(((s4>>48)&0xffff)<<16));
+                    e::log(0xC606u64|((s5&0xffff)<<16)); e::log(0xC607u64|(((s5>>16)&0xffff)<<16));
+                    e::log(0xC608u64|(((s5>>32)&0xffff)<<16)); e::log(0xC609u64|(((s5>>48)&0xffff)<<16));
+                    e::log(0xC60Au64|((gsv&0xffff)<<16)); e::log(0xC60Bu64|(((gsv>>16)&0xffff)<<16));
+                }
+            }
+        }
         if n <= 40 { e::log(0xC700u64 | (((n as u64) & 0xffff) << 16)); e::log(0xC701u64 | ((reason & 0xffff) << 16)); }
         if (n <= 6 || (n>=3000 && n<=3010)) { let rp = e::vcpu_vmread(slot,0x681e); e::log(0xC800u64|(((n as u64)&0xffff)<<16)); e::log(0xC801u64|((reason&0xffff)<<16)); e::log(0xC802u64|((rp&0xffff)<<16)); e::log(0xC803u64|(((rp>>16)&0xffff)<<16)); }
         if reason == 0xFFFF || reason == u64::MAX {
