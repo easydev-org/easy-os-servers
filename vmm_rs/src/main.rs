@@ -559,7 +559,7 @@ pub extern "C" fn _start() -> ! {
         if n <= 40 { e::log(0xC700u64 | (((n as u64) & 0xffff) << 16)); e::log(0xC701u64 | ((reason & 0xffff) << 16)); }
         // DIAG: once kvmclock is live and the guest is spinning (likely srcu), sample RFLAGS.IF +
         // IDTR/GDTR + guest RIP so we can tell whether interrupts are even enabled to be delivered.
-        if unsafe { KVMCLOCK_ON } && n % 4000 == 0 && n > 20000 {
+        if n % 2000 == 0 && n > 3000 {
             let rf = e::vcpu_vmread(slot, 0x6820);
             let idtb = e::vcpu_vmread(slot, 0x6818);
             let gdtb = e::vcpu_vmread(slot, 0x6816);
