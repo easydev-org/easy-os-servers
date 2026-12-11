@@ -736,7 +736,7 @@ pub extern "C" fn _start() -> ! {
                     }
                 }
                 if leaf == 0x4000_0001 {
-                    a = 0x0004_0011; // Xen 4.17 (xenver)
+                    if unsafe { PVH_MODE } { a = 0x0004_0011; } else { a = 0; } // Xen 4.17 only for PVH
                     b = 0; c = 0; d = 0;
                 }
                 // Xen leaves used by early PVH: 0x40000002 (extra), 0x40000003 (features).
