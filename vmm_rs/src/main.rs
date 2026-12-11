@@ -281,13 +281,17 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
     // Periodic state snapshot (cheap; every ~4096 polls) to see queue setup progress.
     VIRT_POLL_COUNT = VIRT_POLL_COUNT.wrapping_add(1);
     if VIRT_POLL_COUNT % 4096 == 0 {
+        let dl = r32(0x080) | (r32(0x084) << 32);
+        let av = r32(0x090) | (r32(0x094) << 32);
+        let avidx = if av != 0 && av < 0x0fff_0000 { gread(rgn_va, av + 2, 2) } else { 0xffff };
         e::log(0xBE00u64 | ((((VIRT_POLL_COUNT as u64) & 0xffff) << 16)));
         e::log(0xBE01u64 | ((qnum as u64 & 0xffff) << 16));          // QueueNum
         e::log(0xBE02u64 | ((r32(0x044) as u64 & 0xffff) << 16));    // QueueReady
-        e::log(0xBE03u64 | ((r32(0x050) as u64 & 0xffff) << 16));    // Status
-        e::log(0xBE04u64 | (((r32(0x080)) & 0xffff) << 16));         // desc lo
-        e::log(0xBE05u64 | (((r32(0x090)) & 0xffff) << 16));         // avail lo
-        e::log(0xBE06u64 | (((r32(0x0a0)) & 0xffff) << 16));         // used lo
+        e::log(0xBE03u64 | ((r32(0x070) as u64 & 0xffff) << 16));    // Status (0x070!)
+        e::log(0xBE04u64 | ((dl & 0xffff) << 16));                   // desc lo
+        e::log(0xBE05u64 | ((av & 0xffff) << 16));                   // avail lo
+        e::log(0xBE06u64 | ((avidx & 0xffff) << 16));                // avail->idx
+        e::log(0xBE07u64 | (((VIRT_LAST_AVAIL as u64) & 0xffff) << 16)); // our last avail
     }
     if qnum == 0 || (r32(0x044) & 1) == 0 { return; }
     let qdesc = r32(0x080) | (r32(0x084) << 32);
