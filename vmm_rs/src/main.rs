@@ -1554,17 +1554,6 @@ pub extern "C" fn _start() -> ! {
                     }
                     }
                 }
-                if cnt_oth % 3000 == 0 {
-                    let rfl = e::vcpu_vmread(slot, 0x6820);
-                    let tpr = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x80) as *const u32) };
-                    let isr = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x100) as *const u32) };
-                    let lv = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x320) as *const u32) };
-                    e::log(0xCA00u64 | ((rfl & (1<<9)) << 7));         // IF
-                    e::log(0xCA01u64 | ((tpr as u64 & 0xffff)<<16));    // TPR
-                    e::log(0xCA02u64 | ((isr as u64 & 0xffff)<<16));    // ISR low
-                    e::log(0xCA03u64 | ((lv as u64 & 0xffff)<<16));     // LVT
-                    e::log(0xCA04u64 | ((cnt_oth as u64 & 0xffff)<<16));
-                }
                 if cnt_oth % 5000 == 0 {
                     // Dump the tail of the exit ring so we see the last real activity
                     // before the guest went into a pure-timer spin (dead/stuck).
