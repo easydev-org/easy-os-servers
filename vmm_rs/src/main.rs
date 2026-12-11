@@ -522,7 +522,6 @@ pub extern "C" fn _start() -> ! {
 
     let mut ok = true;
     ok &= e::vcpu_vmwrite(slot, CTL_PIN, pin as u64);
-    e::log(0xCB10u64 | ((pin as u64 & 0xffff)<<16)); // does bit6 survive capmsr? bit6=0x40
     ok &= e::vcpu_vmwrite(slot, 0x482e, 0x4000); // preempt timer
     ok &= e::vcpu_vmwrite(slot, CTL_PRIMARY, pri as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_SECONDARY, sec as u64);
@@ -833,7 +832,6 @@ pub extern "C" fn _start() -> ! {
         e::vcpu_vmwrite(slot, 0x482e, 0x4000);
         let reason = e::vcpu_run(slot);
         n += 1;
-        if n % 50000 == 0 { e::log(0xCB00u64 | (((n/1000) as u64 & 0xffff)<<16)); e::log(0xCB01u64 | ((reason & 0xffff)<<16)); }
         unsafe { if KVMCLOCK_ON && (n % 8 == 0) { update_kvmclock(rgn_va, KVMCLOCK_GPA); } }
         let _ = kc_tick; kc_tick = kc_tick.wrapping_add(1);
         if n % 2000 == 0 {
