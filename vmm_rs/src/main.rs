@@ -538,7 +538,7 @@ pub extern "C" fn _start() -> ! {
                 e::log(0xE220u64|((tss_pa&0xffff)<<16)); e::log(0xE221u64|(((tss_pa>>16)&0xffff)<<16));
                 e::log(0xE222u64|((r0&0xffff)<<16)); e::log(0xE223u64|(((r0>>16)&0xffff)<<16));
                 e::log(0xE224u64|(((r0>>32)&0xffff)<<16)); e::log(0xE225u64|(((r0>>48)&0xffff)<<16));
-                e::log(0xE226u64|((r1&0xffff)<<16)); e::log(0xE227u64|(((r2&0xffff)<<16));
+                e::log(0xE226u64|((r1&0xffff)<<16)); e::log(0xE227u64|((r2&0xffff)<<16));
                 e::log(0xE228u64|(((r1>>32)&0xffff)<<16)); e::log(0xE229u64|(((r2>>32)&0xffff)<<16));
             }
         }
