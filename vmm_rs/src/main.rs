@@ -691,7 +691,7 @@ pub extern "C" fn _start() -> ! {
                 // Hide the KVM hypervisor: clear CPUID.1:ECX bit31 (hypervisor present) so
                 // Linux does not try kvmclock (which needs host MSRs our guest can't read).
                 if leaf == 1 {
-                    if unsafe { PVH_MODE } { c |= 1u32 << 31; } else { c &= !(1u32 << 31); } // hypervisor present only for PVH
+                    c &= !(1u32 << 31); // no hypervisor present (plain PVH; avoids Xen/KVM guest paths)
                     c &= !(1u32 << 21); // x2APIC
                     c &= !(1u32 << 17); // PCID: nested VMX + PCID CR3/TLB semantics are
                                         // fragile; force non-PCID CR3 so context switches
@@ -731,11 +731,10 @@ pub extern "C" fn _start() -> ! {
                 // Xen/PVH path; a KVM signature made FreeBSD fall through to a broken branch
                 // (jump to 0). Linux doesn't care (it uses its own boot_params path).
                 if leaf == 0x4000_0000 {
-                    if unsafe { PVH_MODE } {
-                        b = 0x566e_6558; c = 0x6558_4d4d; d = 0x4d4d_566e; // "XenVMMXenVMM"
-                    } else {
-                        a = 0; b = 0; c = 0; d = 0; // Linux: no hypervisor signature
-                    }
+                    // No hypervisor signature: plain PVH guests (FreeBSD/NetBSD via start_info)
+                    // must NOT think they are on Xen, or they take the Xen-PV path (hypercalls /
+                    // a different early pmap) and fault. easyemu boots them without one too.
+                    a = 0; b = 0; c = 0; d = 0;
                 }
                 if leaf == 0x4000_0001 {
                     if unsafe { PVH_MODE } { a = 0x0004_0011; } else { a = 0; } // Xen 4.17 only for PVH
