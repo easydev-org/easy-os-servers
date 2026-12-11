@@ -1477,6 +1477,7 @@ pub extern "C" fn _start() -> ! {
                 let vb = unsafe { VIRT_BASE };
                 if n < 100000 && cnt_48 <= 40 { e::log(0xBC00u64|((gpa&0xffff)<<16)); e::log(0xBC01u64|(((gpa>>16)&0xffff)<<16)); }
                 if vb != 0 && gpa >= vb && gpa < vb + 0x1000 {
+                    if cnt_48 <= 60 { e::log(0xBC10u64|(((gpa-vb) as u64 & 0xffff)<<16)); }
                     if unsafe { handle_mmio_mov(rgn_va, slot, cr3v, erip, gpa) } { continue; }
                     // Undecodable MMIO MOV: do NOT break (that freezes the guest in a probe loop).
                     // Advance RIP past the faulting instruction (VM-exit instr length) and leave RDX:RAX
