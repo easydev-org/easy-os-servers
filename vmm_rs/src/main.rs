@@ -416,6 +416,46 @@ pub extern "C" fn _start() -> ! {
             break;
         }
         if n % 20000 == 0 { e::log(0xC900u64 | (((n/1000) as u64 & 0xffff) << 16)); e::log(0xC901u64 | ((reason & 0xffff) << 16)); e::log(0xC902u64 | ((e::vcpu_vmread(slot,0x681e) & 0xffff) << 16)); }
+        if n == 200 {
+            // scan ALL guest RAM for cpio magic '070701' (relocated initrd?)
+            let mut found = 0u32; let mut faddr = 0u64;
+            let mut a = 0x1000usize;
+            while a < 0x10000000 {
+                if unsafe { core::ptr::read_volatile((rgn_va + a) as *const u32) } == 0x30373037 {
+                    found += 1; if faddr==0 { faddr = a as u64; }
+                }
+                a += 0x1000;
+            }
+            let img200 = unsafe { core::ptr::read_volatile((rgn_va + 0x90000 + 0x218) as *const u32) };
+            let sz200  = unsafe { core::ptr::read_volatile((rgn_va + 0x90000 + 0x21c) as *const u32) };
+            e::log(0xCF08u64 | (((img200 as u64) & 0xffff) << 16));
+            e::log(0xCF09u64 | (((sz200 as u64) & 0xffff) << 16));
+            e::log(0xCF10u64 | (((found as u64) & 0xffff) << 16));
+            e::log(0xCF11u64 | ((faddr & 0xffff) << 16)); e::log(0xCF12 | (((faddr>>16)&0xffff)<<16));
+            // dump 8 words around first hit
+            if faddr != 0 {
+                let mut i = 0;
+                let mut a = faddr as usize - 16;
+                while i < 8 {
+                    let wv = unsafe { core::ptr::read_volatile((rgn_va + a) as *const u64) };
+                    e::log((0xCF20u64 + i as u64) | ((wv & 0xffff) << 16));
+                    e::log((0xCF30u64 + i as u64) | (((wv>>16)&0xffff) << 16));
+                    e::log((0xCF40u64 + i as u64) | (((wv>>32)&0xffff) << 16));
+                    a += 8; i += 1;
+                }
+            }
+        }
+        if n == 1 {
+            let img = unsafe { core::ptr::read_volatile((rgn_va + 0x90000 + 0x218) as *const u32) };
+            let sz  = unsafe { core::ptr::read_volatile((rgn_va + 0x90000 + 0x21c) as *const u32) };
+            let ver = unsafe { core::ptr::read_volatile((rgn_va + 0x90000 + 0x206) as *const u16) };
+            let flag= unsafe { core::ptr::read_volatile((rgn_va + 0x90000 + 0x1fe) as *const u16) };
+            e::log(0xCF00u64 | (((img as u64) & 0xffff) << 16));
+            e::log(0xCF01u64 | ((((img as u64)>>16)&0xffff) << 16));
+            e::log(0xCF02u64 | (((sz as u64) & 0xffff) << 16));
+            e::log(0xCF03u64 | (((ver as u64) & 0xffff) << 16));
+            e::log(0xCF04u64 | (((flag as u64) & 0xffff) << 16));
+        }
         let rip = e::vcpu_vmread(slot, 0x681e);
         match reason { 10=>{cnt_a+=1;} 31=>{cnt_1f+=1;} 32=>{cnt_20+=1;} 30=>{cnt_30+=1;} 48=>{cnt_48+=1;} 12=>{cnt_12+=1;} _=>{cnt_oth+=1;} }
         match reason {
