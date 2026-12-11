@@ -1526,23 +1526,6 @@ pub extern "C" fn _start() -> ! {
                     } else if n > 2000 && (n % 128) == 0 && e::vcpu_vmread(slot, 0x6818) != 0 {
                         // Periodic tick so the guest's scheduler/timekeeping advances.
                         e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | wake);
-                    } else if (n % 128) == 64 && e::vcpu_vmread(slot, 0x6818) != 0 {
-                        // Also deliver the SERIAL TX interrupt so the guest's tty/console write
-                        // path drains its flip buffer (kernel printk is polled, but userspace
-                        // write() needs the UART IRQ). Vector = IOAPIC RTE low byte for GSI 4.
-                        // Our IOAPIC backs at 0x0FE05000; selected index in IOREGSEL, data in IOWIN.
-                        let sb = rgn_va + 0x0FE05000;
-                        let sel = unsafe { core::ptr::read_volatile(sb as *const u32) };
-                        let idx = ((sel & 0xff) - 0x10) / 2; // RTE n = 0x10 + 2n
-                        if idx < 24 {
-                            let win = unsafe { core::ptr::read_volatile((sb+0x10) as *const u32) };
-                            let svec = (win & 0xff) as u64;
-                            let _ = svec; // (RTE4 low is what we want but sel may differ)
-                        }
-                        // For COM1 GSI4: force-inject its vector by reading RTE4 directly if the
-                        // guest left IOREGSEL pinned; fall back to 0x24 (typical ISA IRQ4 vector).
-                        let com_vec: u64 = 0x24;
-                        if guest_if { e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | com_vec); }
                     }
                     }
                 }
