@@ -1122,6 +1122,7 @@ pub extern "C" fn _start() -> ! {
                 let q = e::vcpu_exitinfo(slot, 0);
                 let is_in = (q & 0x1) != 0;
                 let port = ((q >> 16) & 0xffff) as u16;
+                if io_log < 250 { io_log += 1; e::log(0xBE00u64 | ((port as u64 & 0xffff)<<16)); e::log(0xBE01u64 | ((is_in as u64)<<16)); }
                 let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 1 } else { l } };
                 let rax = e::vcpu_getgpr(slot, 0);
                 // COM1 data port (0x3f8): emit the byte directly to easyos's serial.
