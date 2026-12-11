@@ -492,7 +492,7 @@ pub extern "C" fn _start() -> ! {
     for _ in 0..300000 {
         let reason = e::vcpu_run(slot);
         n += 1;
-        if n == 700 || n == 1500 {
+        if n == 999999 {
             // Dump candidate TSS at guest 0x3000: rsp0 at +4
             let r0 = unsafe { core::ptr::read_volatile((rgn_va + 0x3000 + 4) as *const u64) };
             e::log(0xD110u64|((r0&0xffff)<<16)); e::log(0xD111|(((r0>>16)&0xffff)<<16)); e::log(0xD112|(((r0>>32)&0xffff)<<16)); e::log(0xD113|(((r0>>48)&0xffff)<<16));
