@@ -973,6 +973,7 @@ pub extern "C" fn _start() -> ! {
                 // detect_extended_topology() terminates instead of looping on our values.
                 if leaf == 0xb || leaf == 0x1f || leaf == 0x21 { a=0; b=0; c=0; d=0; }
                 if leaf == 0xd { a=0; b=0; c=0; d=0; } // no XSAVE state enumeration
+                if leaf == 5 { a=0; b=0; c=0; d=0; } // no MONITOR/MWAIT (MWAIT doesn't VM-exit -> guest freeze)
                 if leaf == 0x15 && unsafe { PVH_MODE } { a = 1; b = 100; c = 29_000_000; d = 0; }
                 if leaf == 0x16 && unsafe { PVH_MODE } { a = 2900; b = 2900; c = 100; d = 0; }
                 // Leaf 0x80000001 EDX bit27 = RDTSCP. Nested VMX here does not permit the
