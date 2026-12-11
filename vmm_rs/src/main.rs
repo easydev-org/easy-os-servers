@@ -548,7 +548,8 @@ pub extern "C" fn _start() -> ! {
             let rsp2 = e::vcpu_vmread(slot, 0x681c);
             let gsv = e::vcpu_vmread(slot, 0x6810);
             ring[ring_i] = [n as u64, reason & 0xffff, cs, rip2, rsp2, gsv,
-                            e::vcpu_exitinfo(slot,0) & 0xffff_ffff, 0];
+                            e::vcpu_exitinfo(slot,31) & 0xffff_ffff_ffff_ffff,   // phys GS at exit
+                            e::vcpu_exitinfo(slot,32) & 0xffff_ffff_ffff_ffff];  // phys KGS at exit
             ring_i = (ring_i + 1) % RING;
         }
         if n <= 40 { e::log(0xC700u64 | (((n as u64) & 0xffff) << 16)); e::log(0xC701u64 | ((reason & 0xffff) << 16)); }
@@ -986,7 +987,8 @@ pub extern "C" fn _start() -> ! {
                         e::log(0xDA04u64|((r[3]&0xffff)<<16)); e::log(0xDA05u64|(((r[3]>>16)&0xffff)<<16));
                         e::log(0xDA06u64|((r[4]&0xffff)<<16)); e::log(0xDA07u64|(((r[4]>>16)&0xffff)<<16));
                         e::log(0xDA08u64|((r[5]&0xffff)<<16)); e::log(0xDA09u64|(((r[5]>>32)&0xffff)<<16));
-                        e::log(0xDA0Au64|((r[6]&0xffff)<<16));
+                        e::log(0xDA0Au64|((r[6]&0xffff)<<16)); e::log(0xDA0Bu64|(((r[6]>>32)&0xffff)<<16));
+                        e::log(0xDA0Cu64|((r[7]&0xffff)<<16)); e::log(0xDA0Du64|(((r[7]>>32)&0xffff)<<16));
                     }
                 }
                 if cnt_oth <= 20 || (cnt_oth % 3000) == 0 {
@@ -1028,7 +1030,10 @@ pub extern "C" fn _start() -> ! {
         e::log(0xDA04u64 | ((r[3] & 0xffff) << 16)); e::log(0xDA05u64 | (((r[3]>>16)&0xffff)<<16)); // rip
         e::log(0xDA06u64 | ((r[4] & 0xffff) << 16)); e::log(0xDA07u64 | (((r[4]>>16)&0xffff)<<16)); // rsp
         e::log(0xDA08u64 | ((r[5] & 0xffff) << 16)); e::log(0xDA09u64 | (((r[5]>>32)&0xffff)<<16)); // gs
-        e::log(0xDA0Au64 | ((r[6] & 0xffff) << 16));             // qual
+        e::log(0xDA0Au64 | ((r[6] & 0xffff) << 16));
+        e::log(0xDA0Bu64 | (((r[6]>>32)&0xffff)<<16));
+        e::log(0xDA0Cu64 | ((r[7] & 0xffff) << 16));
+        e::log(0xDA0Du64 | (((r[7]>>32)&0xffff)<<16));
     }
     let _ = hlt;
     e::exit(0);
