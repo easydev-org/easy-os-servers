@@ -518,6 +518,7 @@ pub extern "C" fn _start() -> ! {
     // GPR indices (Intel order used by the get/set syscalls):
     const RAX: u64 = 0; const RCX: u64 = 1; const RDX: u64 = 2; const RBX: u64 = 3;
     let mut n = 0u32;
+    let mut gp_cnt = 0u32;
     let mut spin_log = 0u64;
     let mut tsc_base = 0u64;
     let mut rtc_index = 0u8;
@@ -584,6 +585,7 @@ pub extern "C" fn _start() -> ! {
                 }
             }
         }
+        if n == 42000 { e::vcpu_vmwrite(slot, 0x4004, (1u64<<13)); } // trap #GP
         if n <= 40 { e::log(0xC700u64 | (((n as u64) & 0xffff) << 16)); e::log(0xC701u64 | ((reason & 0xffff) << 16)); }
         if (n <= 6 || (n>=3000 && n<=3010)) { let rp = e::vcpu_vmread(slot,0x681e); e::log(0xC800u64|(((n as u64)&0xffff)<<16)); e::log(0xC801u64|((reason&0xffff)<<16)); e::log(0xC802u64|((rp&0xffff)<<16)); e::log(0xC803u64|(((rp>>16)&0xffff)<<16)); }
         if reason == 0xFFFF || reason == u64::MAX {
@@ -807,6 +809,23 @@ pub extern "C" fn _start() -> ! {
                 let info = e::vcpu_vmread(slot, 0x4404);
                 let errc = e::vcpu_vmread(slot, 0x4406);
                 let vec = info & 0xff;
+                if vec == 13 {
+                    let cs = e::vcpu_vmread(slot, 0x0802) & 0xffff;
+                    let rip2 = e::vcpu_vmread(slot, 0x681e);
+                    let rsp2 = e::vcpu_vmread(slot, 0x681c);
+                    if gp_cnt < 20 {
+                        e::log(0xE700u64|(((n as u64)&0xffff)<<16));
+                        e::log(0xE701u64|((errc&0xffff)<<16));
+                        e::log(0xE702u64|((cs&0xffff)<<16));
+                        e::log(0xE703u64|((rip2&0xffff)<<16)); e::log(0xE704u64|(((rip2>>16)&0xffff)<<16));
+                        e::log(0xE705u64|(((rip2>>32)&0xffff)<<16)); e::log(0xE706u64|(((rip2>>48)&0xffff)<<16));
+                        e::log(0xE707u64|((rsp2&0xffff)<<16)); e::log(0xE708u64|(((rsp2>>32)&0xffff)<<16));
+                    }
+                    gp_cnt += 1;
+                    e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64|(1u64<<11)|13u64|(3u64<<8));
+                    e::vcpu_vmwrite(slot, 0x4018, errc);
+                    continue;
+                }
                 let rip  = e::vcpu_vmread(slot, 0x681e);
                 let rsp  = e::vcpu_vmread(slot, 0x681c);
                 let cr3  = e::vcpu_vmread(slot, 0x6802);
