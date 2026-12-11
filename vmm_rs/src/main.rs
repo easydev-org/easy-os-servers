@@ -683,8 +683,12 @@ pub extern "C" fn _start() -> ! {
                         e::vcpu_vmwrite(slot, 0x6810, val);
                         e::vcpu_setmsrshadow(slot, 0, val);
                     }
-                    0xc0000102 => { // KERNEL_GS_BASE: shadow; run() loads physical MSR so swapgs works
+                    0xc0000102 => { // KERNEL_GS_BASE: write the PHYSICAL MSR so the guest's
+                        // later `swapgs` (syscall/exception entry) sees the right value.
+                        // Updating only the shadow left it 0 -> swapgs made GS=0 -> the
+                        // per-CPU %gs load faulted recursively until the stack guard.
                         e::vcpu_setmsrshadow(slot, 1, val);
+                        e::msr_write(0xc0000102, val);
                     }
                     0xc0000100 => { // FS_BASE
                         e::vcpu_vmwrite(slot, 0x680e, val);
