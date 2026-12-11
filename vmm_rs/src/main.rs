@@ -483,6 +483,7 @@ pub extern "C" fn _start() -> ! {
     let mut tsd_wr = 0u32;
     let mut cpuid_log = 0u32;
     let mut cnt_a = 0u32; let mut cnt_1f = 0u32; let mut cnt_20 = 0u32; let mut cnt_30 = 0u32; let mut cnt_48 = 0u32; let mut cnt_12 = 0u32; let mut cnt_oth = 0u32;
+    let mut next_tick: u64 = 0;
     let mut exit_idx = 0usize;
     let mut pf_cnt = 0u32;
     let mut ridx = 0usize;
@@ -1022,57 +1023,29 @@ pub extern "C" fn _start() -> ! {
                 break;
             }
             52 => {
-                // Preemption-timer exit: deliver the guest's own LAPIC timer interrupt,
-                // which it programmed into the fake LAPIC (LVT timer @0x320, vector in
-                // bits 7:0). Without a real tick the guest's schedule_timeout / hung_task
-                // spins forever. Inject via VM-entry interruption-info (external IRQ).
+                // Preemption-timer exit: this is our clock. kvmclock gives the guest time READINGS
+                // but NOT interrupts; the scheduler/timer-wheel only advances when a real timer IRQ
+                // is DELIVERED. So we synthesize a ~100 Hz IRQ0 here, once kvmclock is live (the
+                // guest has finished setup_arch and installed its IDT — injecting earlier broke
+                // boot). Rate: one IRQ0 per ~10 host-TSC-ms.
                 cnt_oth += 1;
-                // Once the guest is in ring-3 (CS=0x33), its IDT + interrupt routing are fully
-                // up, so injecting is safe (earlier attempts injected pre-user and broke boot).
-                // Both the kernel console (ttyS0) and the timer need interrupts to progress:
-                // without them jiffies freezes and the UART FIFO never drains, so even "Run /init"
-                // and the /init banner stay stuck. Deliver IRQ0 (timer, vec 0x20) and IRQ4
-                // (COM1 TX, vec 0x24) once user mode is observed.
                 {
-                    // With kvmclock keeping time, the guest boots well past hung_task. It now
-                    // needs real timer IRQs for RCU/initcalls. Inject IRQ0 once we are deep into
-                    // boot (n past the decompressor + early arch setup, IDT installed) — both in
-                    // kernel and user context. Gentle cadence (#32) so we don't flood.
-                    let _cs = e::vcpu_vmread(slot, 0x0802) & 0xffff;
-                    if n > 15000 && (cnt_oth % 32) == 0 {
-                        e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | 0x20);
+                    if unsafe { KVMCLOCK_ON } {
+                        // Read host TSC; deliver when >= tick_interval since last tick.
+                        let now = unsafe { let lo: u32; let hi: u32;
+                            core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack));
+                            ((hi as u64) << 32) | lo as u64 };
+                        // 2.9 GHz -> 100 Hz tick = 29,000,000 TSC per tick.
+                        if now.wrapping_sub(next_tick) < (1u64 << 63) {
+                            if now >= next_tick {
+                                e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | 0x20); // IRQ0 timer
+                                next_tick = now.wrapping_add(29_000_000);
+                            }
+                        } else {
+                            next_tick = now.wrapping_add(29_000_000);
+                        }
                     }
                 }
-                {
-                    // The guest uses the PIT (IRQ0 -> vector 0x20) for its tick; it does
-                    // not program the LAPIC timer (LVT stays 0). Deliver IRQ0 (vector 0x20)
-                    // periodically so schedule_timeout / hung_task and the jiffies clock
-                    // advance. type 0 (external IRQ), valid bit 31, vector 0x20.
-                    // Only inject once the guest has finished early IDT/PIC setup and is
-                    // into its initcall phase (a high preempt-exit count); injecting during
-                    // the decompressor/early-boot corrupts it. Start after ~30k exits.
-                    // Deliver the PIT channel-0 tick (IRQ0 -> vector 0x20) once the guest
-                    // has programmed the PIT. The guest's jiffies clock froze at boot
-                    // otherwise, stalling hung_task and all timed waits. We only start
-                    // after pit_prog (set on the 0x43 control-word write) so early boot
-                    // (before the IDT/PIC are ready) is untouched.
-                    if cnt_oth == 4 || cnt_oth == 100 || cnt_oth==1000 {
-                        e::log(0xDE77u64|(((cnt_oth as u64)&0xffff)<<16));
-                        e::log(0xDE78u64|((pit_prog as u64)<<16));
-                    }
-                    // Read the guest's LAPIC LVT timer vector (it programs the fake
-                    // APIC MMIO scratch at 0x0FE03000+0x320). If the guest armed the
-                    // APIC timer with a valid vector, deliver it so jiffies advance.
-                    // No synthetic timer injection: delivering an unprepared vector (the guest
-                    // has not installed its IDT entry / is IF=0 during initcalls) wedges it at
-                    // hung_task. The guest must arm its own timer; we only observe.
-                    let lvt = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x320) as *const u32) };
-                    if cnt_oth % 2000 == 0 {
-                        e::log(0xDE79u64|(((cnt_oth as u64)&0xffff)<<16));
-                        e::log(0xDE7Au64|((lvt as u64 & 0xffff)<<16));
-                    }
-                }
-
                 if cnt_oth % 5000 == 0 {
                     // Dump the tail of the exit ring so we see the last real activity
                     // before the guest went into a pure-timer spin (dead/stuck).
