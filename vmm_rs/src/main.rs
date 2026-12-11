@@ -845,6 +845,10 @@ pub extern "C" fn _start() -> ! {
                 let cr = q & 0xf;
                 let access = (q >> 4) & 0x3;
                 let reg = (q >> 8) & 0xf;
+                e::log(0xDB70u64|(((n as u64)&0xffff)<<16));
+                e::log(0xDB71u64|((cr&0xffff)<<16));
+                e::log(0xDB72u64|(((e::vcpu_getgpr(slot, reg))&0xffff)<<16));
+                e::log(0xDB73u64|(((e::vcpu_getgpr(slot, reg)>>16)&0xffff)<<16));
                 // MOV to control register (access==0). Apply CR0/CR3/CR4 to the VMCS guest
                 // fields. CR0.PG + CR3 matter for the PVH 32->64-bit long-mode transition
                 // (FreeBSD/NetBSD build page tables then mov cr3/mov cr0 PG); ignoring them
