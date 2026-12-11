@@ -906,8 +906,7 @@ pub extern "C" fn _start() -> ! {
         // restore PG -> lret). A timer exit in that window makes long-mode reconcile force IA32E
         // off / reject the lret. PVH boot still exits frequently on CPUID/MSR/IO; once it settles
         // into steady state we could re-enable, but early boot must not be interrupted.
-        if unsafe { PVH_MODE } { e::vcpu_vmwrite(slot, 0x482e, 0x7FFF_FFFF); }
-        else { e::vcpu_vmwrite(slot, 0x482e, 0x4000); }
+        e::vcpu_vmwrite(slot, 0x482e, 0x4000);
         let reason = e::vcpu_run(slot);
         n += 1;
         // Poll the virtio backing-page queue every exit: writes (queue addresses, avail idx, notify)
