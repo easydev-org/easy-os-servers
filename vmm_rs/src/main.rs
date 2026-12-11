@@ -565,7 +565,7 @@ pub extern "C" fn _start() -> ! {
                 e::log(0xB10Fu64|(((tos>>32)&0xffff)<<16)); e::log(0xB110u64|(((tos>>48)&0xffff)<<16));
             }
         }
-        if n>=43400 && n<=43600 && n%20==0 {
+        if n>=38000 && n<=42000 && n%50==0 {
             unsafe {
                 if MSR_LIST_VA!=0 {
                     let s4 = core::ptr::read_unaligned((MSR_LIST_VA+64+8) as *const u64);
