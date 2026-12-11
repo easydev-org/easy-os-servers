@@ -492,6 +492,16 @@ pub extern "C" fn _start() -> ! {
     for _ in 0..300000 {
         let reason = e::vcpu_run(slot);
         n += 1;
+        if n == 700 {
+            let trb = e::vcpu_vmread(slot, 0x6814);
+            let tra = e::vcpu_vmread(slot, 0x4822);
+            let gsb = e::vcpu_vmread(slot, 0x6810);
+            let trl = e::vcpu_vmread(slot, 0x480e);
+            e::log(0xD100u64|((trb&0xffff)<<16)); e::log(0xD101|(((trb>>16)&0xffff)<<16)); e::log(0xD102|(((trb>>32)&0xffff)<<16)); e::log(0xD103|(((trb>>48)&0xffff)<<16));
+            e::log(0xD104u64|((tra&0xffff)<<16)); e::log(0xD105|((trb>>0)));
+            e::log(0xD106u64|((trl&0xffff)<<16));
+            e::log(0xD107u64|((gsb&0xffff)<<16)); e::log(0xD108|(((gsb>>16)&0xffff)<<16));
+        }
         if n <= 40 { e::log(0xC700u64 | (((n as u64) & 0xffff) << 16)); e::log(0xC701u64 | ((reason & 0xffff) << 16)); }
         if (n <= 6 || (n>=3000 && n<=3010)) { let rp = e::vcpu_vmread(slot,0x681e); e::log(0xC800u64|(((n as u64)&0xffff)<<16)); e::log(0xC801u64|((reason&0xffff)<<16)); e::log(0xC802u64|((rp&0xffff)<<16)); e::log(0xC803u64|(((rp>>16)&0xffff)<<16)); }
         if reason == 0xFFFF || reason == u64::MAX {
