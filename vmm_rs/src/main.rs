@@ -1354,7 +1354,12 @@ pub extern "C" fn _start() -> ! {
                 // a nop the guest busy-polls its idle loop instead, so the preemption timer keeps
                 // producing exits and we can deliver timer interrupts. Also drop a pending timer
                 // interrupt so an idle guest advances its jiffies.
-                {
+                // PVH (FreeBSD): the guest's LAPIC timer is delivered from the reason-52 path, so
+                // HLT must be a PURE nop — do NOT also inject an interrupt here. Injecting on the
+                // HLT exit (right after the skip) put the VMCS into an invalid entry state and the
+                // very next VM-entry failed with reason 33. Linux (non-PVH) keeps the injection,
+                // which its jiffies path relies on.
+                if !unsafe { PVH_MODE } {
                     let lvt = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x320) as *const u32) };
                     let vec = (lvt & 0xff) as u64;
                     let wake = if vec >= 0x20 && vec < 0xff { vec } else { 0x20 };
