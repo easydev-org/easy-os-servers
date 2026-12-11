@@ -967,8 +967,13 @@ pub extern "C" fn _start() -> ! {
                     // otherwise, stalling hung_task and all timed waits. We only start
                     // after pit_prog (set on the 0x43 control-word write) so early boot
                     // (before the IDT/PIC are ready) is untouched.
+                    if cnt_oth == 4 || cnt_oth == 100 || cnt_oth==1000 {
+                        e::log(0xDE77u64|(((cnt_oth as u64)&0xffff)<<16));
+                        e::log(0xDE78u64|((pit_prog as u64)<<16));
+                    }
                     if pit_prog && (cnt_oth % 4) == 0 {
                         e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | 0x20);
+                        if cnt_oth % 200 == 0 { e::log(0xDE79u64|(((cnt_oth as u64)&0xffff)<<16)); }
                     }
                 }
 
