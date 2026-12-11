@@ -543,6 +543,18 @@ pub extern "C" fn _start() -> ! {
                 e::log(0xE228u64|(((r1>>32)&0xffff)<<16)); e::log(0xE229u64|(((r2>>32)&0xffff)<<16));
             }
         }
+        if n>=27000 && n<=29500 {
+            let rip = e::vcpu_vmread(slot,0x681e);
+            let rsp = e::vcpu_vmread(slot,0x681c);
+            let ia = e::vcpu_exitinfo(slot, 0);
+            if (rip>>32)==0xffffffff || (rsp>>32)==0xffffc900 {
+                e::log(0xF100u64|(((n as u64)&0xffff)<<16));
+                e::log(0xF101u64|((reason&0xffff)<<16));
+                e::log(0xF102u64|(((rip)&0xffff)<<16)); e::log(0xF103u64|(((rip>>16)&0xffff)<<16));
+                e::log(0xF104u64|(((rsp)&0xffff)<<16)); e::log(0xF105u64|(((rsp>>16)&0xffff)<<16));
+                e::log(0xF106u64|((ia&0xffff)<<16));
+            }
+        }
         if n <= 40 { e::log(0xC700u64 | (((n as u64) & 0xffff) << 16)); e::log(0xC701u64 | ((reason & 0xffff) << 16)); }
         if (n <= 6 || (n>=3000 && n<=3010)) { let rp = e::vcpu_vmread(slot,0x681e); e::log(0xC800u64|(((n as u64)&0xffff)<<16)); e::log(0xC801u64|((reason&0xffff)<<16)); e::log(0xC802u64|((rp&0xffff)<<16)); e::log(0xC803u64|(((rp>>16)&0xffff)<<16)); }
         if reason == 0xFFFF || reason == u64::MAX {
