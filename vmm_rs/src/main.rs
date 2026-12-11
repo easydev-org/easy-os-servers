@@ -228,6 +228,7 @@ unsafe fn handle_mmio_mov(rgn_va: usize, slot: usize, cr3: u64, rip: u64, gpa: u
         if size == 1 { let old = e::vcpu_getgpr(slot, reg_field as u64) & !0xffu64; e::vcpu_setgpr(slot, reg_field as u64, old | (v & 0xff)); }
         else if size==8 { e::vcpu_setgpr(slot, reg_field as u64, v); }
         else { e::vcpu_setgpr(slot, reg_field as u64, v & 0xffff_ffff); }
+        if unsafe { VIRT_BASE } != 0 && off == 0x010 && cnt48v <= 20 { cnt48v+=1; e::log(0xDEE0u64|((reg_field as u64)<<16)); e::log(0xDEE1u64|((v&0xffff)<<16)); e::log(0xDEE2u64|((VIRT_FSEL as u64&0xffff)<<16)); }
         let ilen = modrm_len(b1) + pfx;
         e::vcpu_vmwrite(slot, 0x681e, rip + ilen as u64);
     }
