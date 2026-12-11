@@ -497,6 +497,19 @@ pub extern "C" fn _start() -> ! {
             let r0 = unsafe { core::ptr::read_volatile((rgn_va + 0x3000 + 4) as *const u64) };
             e::log(0xD110u64|((r0&0xffff)<<16)); e::log(0xD111|(((r0>>16)&0xffff)<<16)); e::log(0xD112|(((r0>>32)&0xffff)<<16)); e::log(0xD113|(((r0>>48)&0xffff)<<16));
             // also what's at 0x3000 raw first 16 bytes
+            // scan low guest RAM for TSS.rsp0-like values (fff...c000 task stacks)
+            let mut found=0u32; let mut fa=0u64; let mut fv=0u64;
+            let mut off=0x1000usize;
+            while off < 0x2000000 {
+                let w=unsafe{core::ptr::read_volatile((rgn_va+off) as *const u64)};
+                if (w & 0xffff_ffff_0000_0000)==0xffff_c900_0000_0000 && (w & 0xfff)==0 {
+                    found+=1; if fa==0 { fa=off as u64; fv=w; }
+                }
+                off+=8;
+            }
+            e::log(0xD120u64|((found&0xffff)<<16));
+            e::log(0xD121u64|((fa&0xffff)<<16)); e::log(0xD122|(((fa>>16)&0xffff)<<16)); e::log(0xD123|(((fa>>32)&0xffff)<<16));
+            e::log(0xD124u64|((fv&0xffff)<<16)); e::log(0xD125|(((fv>>16)&0xffff)<<16)); e::log(0xD126|(((fv>>32)&0xffff)<<16)); e::log(0xD127|(((fv>>48)&0xffff)<<16));
             let a=unsafe{core::ptr::read_volatile((rgn_va+0x3000) as *const u64)};
             let b=unsafe{core::ptr::read_volatile((rgn_va+0x3008) as *const u64)};
             e::log(0xD114u64|((a&0xffff)<<16)); e::log(0xD115|(((a>>16)&0xffff)<<16));
