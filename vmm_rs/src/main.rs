@@ -170,8 +170,12 @@ unsafe fn handle_mmio_mov(rgn_va: usize, slot: usize, cr3: u64, rip: u64, gpa: u
     let ipa = gva_to_gpa(rgn_va, cr3, rip);
     if ipa == u64::MAX { return false; }
     let base = rgn_va + (ipa as usize & 0x0fff_ffff);
-    let b0 = core::ptr::read_volatile(base as *const u8);
-    let b1 = core::ptr::read_volatile((base+1) as *const u8);
+    let mut b0 = core::ptr::read_volatile(base as *const u8);
+    let mut pfx = 0usize;
+    let mut rexw = false;
+    // Skip REX prefix (0x40..0x4F); REX.W => 64-bit operand.
+    if b0 & 0xf0 == 0x40 { rexw = (b0 & 0x08) != 0; pfx = 1; b0 = core::ptr::read_volatile((base+1) as *const u8); }
+    let b1 = core::ptr::read_volatile((base+pfx+1) as *const u8);
     // Determine operand size + direction from common opcodes:
     //  88/r  mov r8, r/m8    8a/r  mov r/m8, r8
     //  89/r  mov r32/64, r/m  8b/r  mov r/m, r32/64
@@ -180,11 +184,11 @@ unsafe fn handle_mmio_mov(rgn_va: usize, slot: usize, cr3: u64, rip: u64, gpa: u
     let (is_write, size, reg_field, is_imm) = match b0 {
         0x88 => (true, 1usize, (b1>>3)&7, false),
         0x8a => (false, 1usize, (b1>>3)&7, false),
-        0x89 => (true, if b1>=0x00 { 4usize } else {4}, (b1>>3)&7, false),
-        0x8b => (false, 4usize, (b1>>3)&7, false),
+        0x89 => (true, if rexw {8} else {4}, (b1>>3)&7, false),
+        0x8b => (false, if rexw {8} else {4}, (b1>>3)&7, false),
         0xc6 => (true, 1usize, 0u8, true),
-        0xc7 => (true, 4usize, 0u8, true),
-        0xa0 => (false, 1usize, 0u8, false), // mov al, moffs (imm addr)
+        0xc7 => (true, if rexw {4} else {4}, 0u8, true),
+        0xa0 => (false, 1usize, 0u8, false),
         0xa1 => (false, 4usize, 0u8, false),
         0xa2 => (true, 1usize, 0u8, false),
         0xa3 => (true, 4usize, 0u8, false),
@@ -197,17 +201,18 @@ unsafe fn handle_mmio_mov(rgn_va: usize, slot: usize, cr3: u64, rip: u64, gpa: u
         let v = if is_imm {
             if size == 1 { b1 as u64 } else { gread(rgn_va, rip+2, 4) }
         } else {
-            e::vcpu_getgpr(slot, reg_field as u64) & (if size==1 {0xff} else {0xffff_ffff})
+            e::vcpu_getgpr(slot, reg_field as u64) & (if size==1 {0xff} else if size==8 {!0u64} else {0xffff_ffff})
         };
         virtio_mmio_access(rgn_va, off, true, size, v);
-        let ilen = if is_imm { 2 + if size==1 {1} else {4} } else { 2 };
-        e::vcpu_vmwrite(slot, 0x681e, rip + ilen);
+        let ilen = (if is_imm { 2 + if size==1 {1} else {4} } else { 2 }) + pfx;
+        e::vcpu_vmwrite(slot, 0x681e, rip + ilen as u64);
     } else {
         let v = virtio_mmio_access(rgn_va, off, false, size, 0);
         if size == 1 { let old = e::vcpu_getgpr(slot, reg_field as u64) & !0xffu64; e::vcpu_setgpr(slot, reg_field as u64, old | (v & 0xff)); }
+        else if size==8 { e::vcpu_setgpr(slot, reg_field as u64, v); }
         else { e::vcpu_setgpr(slot, reg_field as u64, v & 0xffff_ffff); }
-        let ilen = 2;
-        e::vcpu_vmwrite(slot, 0x681e, rip + ilen);
+        let ilen = 2 + pfx;
+        e::vcpu_vmwrite(slot, 0x681e, rip + ilen as u64);
     }
     true
 }
@@ -1141,7 +1146,7 @@ pub extern "C" fn _start() -> ! {
                     e::vcpu_vmwrite(slot, 0x6804, val | (1u64 << 13));
                 }
                 let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 3 } else { l } };
-                e::vcpu_vmwrite(slot, 0x681e, rip + ilen);
+                e::vcpu_vmwrite(slot, 0x681e, rip + ilen as u64);
             }
             12 => { // HLT
                 e::log(0xDE02u64 | (12u64 << 16)); // VM-exit reason 12 (HLT) observed
@@ -1412,7 +1417,7 @@ pub extern "C" fn _start() -> ! {
                     let ne = (rax & !0xff) | (val as u64);
                     e::vcpu_setgpr(slot, 0, ne);
                 }
-                e::vcpu_vmwrite(slot, 0x681e, rip + ilen);
+                e::vcpu_vmwrite(slot, 0x681e, rip + ilen as u64);
             }
             37 => {
                 let r = e::vcpu_vmread(slot, 0x681e);
@@ -1566,7 +1571,7 @@ pub extern "C" fn _start() -> ! {
                 // the value the CPU already has so XSAVE/XRSTOR in the guest work.
                 // exit_qual[0] tells whether this was XSETBV; instr len is in 0x440c.
                 let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 3 } else { l } };
-                e::vcpu_vmwrite(slot, 0x681e, rip + ilen);
+                e::vcpu_vmwrite(slot, 0x681e, rip + ilen as u64);
             }
             _ => { e::log(0xDE98u64 | (((reason & 0xffff) as u64) << 16)); break; }
         }
