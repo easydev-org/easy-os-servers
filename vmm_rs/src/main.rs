@@ -487,6 +487,21 @@ pub extern "C" fn _start() -> ! {
     for _ in 0..300000 {
         let reason = e::vcpu_run(slot);
         n += 1;
+        if n % 200 == 0 && n > 30000 {
+            for kk in 0..4 {
+                let idx = (ring_i + RING - 4 + kk) % RING;
+                let r = ring[idx];
+                if r[0]==0 { continue; }
+                e::log(0xDA00u64|(((kk as u64)&0xffff)<<16));
+                e::log(0xDA01u64|((r[0]&0xffff)<<16));
+                e::log(0xDA02u64|((r[1]&0xffff)<<16));
+                e::log(0xDA03u64|((r[2]&0xffff)<<16));
+                e::log(0xDA04u64|((r[3]&0xffff)<<16)); e::log(0xDA05u64|(((r[3]>>16)&0xffff)<<16));
+                e::log(0xDA06u64|((r[4]&0xffff)<<16)); e::log(0xDA07u64|(((r[4]>>16)&0xffff)<<16));
+                e::log(0xDA0Au64|((r[6]&0xffff)<<16)); e::log(0xDA0Bu64|(((r[6]>>32)&0xffff)<<16));
+                e::log(0xDA0Cu64|((r[7]&0xffff)<<16)); e::log(0xDA0Du64|(((r[7]>>32)&0xffff)<<16));
+            }
+        }
         {
             let cs = e::vcpu_vmread(slot, 0x0802) & 0xffff;
             let rip2 = e::vcpu_vmread(slot, 0x681e);
