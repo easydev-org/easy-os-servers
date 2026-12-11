@@ -845,12 +845,18 @@ pub extern "C" fn _start() -> ! {
                 let cr = q & 0xf;
                 let access = (q >> 4) & 0x3;
                 let reg = (q >> 8) & 0xf;
-                if cr == 4 && access == 0 {
-                    // mov to CR4: apply guest value but keep VMXE (nested KVM requires
-                    // L2 CR4.VMXE always set). Read-shadow stays 0 so every CR4 write
-                    // keeps trapping here.
-                    let val = e::vcpu_getgpr(slot, reg) | (1u64 << 13);
-                    e::vcpu_vmwrite(slot, 0x6804, val);
+                // MOV to control register (access==0). Apply CR0/CR3/CR4 to the VMCS guest
+                // fields. CR0.PG + CR3 matter for the PVH 32->64-bit long-mode transition
+                // (FreeBSD/NetBSD build page tables then mov cr3/mov cr0 PG); ignoring them
+                // left paging off and the guest jumped to 0. Keep VMXE set in CR4 (nested).
+                if access == 0 {
+                    let val = e::vcpu_getgpr(slot, reg);
+                    match cr {
+                        0 => e::vcpu_vmwrite(slot, 0x6800, val | 0x10), // CR0 (+ET)
+                        3 => e::vcpu_vmwrite(slot, 0x6802, val),        // CR3
+                        4 => e::vcpu_vmwrite(slot, 0x6804, val | (1u64 << 13)), // CR4 (+VMXE)
+                        _ => {}
+                    }
                 }
                 let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 3 } else { l } };
                 e::vcpu_vmwrite(slot, 0x681e, rip + ilen);
