@@ -298,7 +298,7 @@ pub extern "C" fn _start() -> ! {
 
     // Execution controls WITHOUT EPT (nested KVM shadow-pages). HLT exiting +
     // ext-int exiting, 64-bit host & guest.
-    let mut pri = ctl((1 << 31) | (1 << 7) | (1 << 15), pri_msr); // 2nd + HLT + CR3-load exiting (all modes)
+    let mut pri = ctl((1 << 31) | (1 << 7), pri_msr); // 2nd + HLT (NO CR3-load exiting: native CR3 stays in sync)
     let sec = ctl((1 << 1) | (1 << 7), sec_msr);        // enable EPT + unrestricted guest (32-bit prot, PG=0)
     let sec = (sec | must_be_set(sec_msr)) & may_be_set(sec_msr);
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
@@ -859,34 +859,12 @@ pub extern "C" fn _start() -> ! {
                 // MOV to control register (access==0). CR4 always applies (+VMXE for nested).
                 // CR0/CR3 are only relevant to the PVH 32->64-bit transition; handle them only
                 // in PVH mode so Linux's CR management is untouched.
-                if access == 0 {
+                // Only CR4 writes are trapped (VMXE mask). CR0/CR3 update natively (no exiting),
+                // so the VMCS guest CR0/CR3 stay in sync via VMX save/restore. Emulating CR3 by
+                // reading the GPR was unreliable (stale register) and broke the pmap switch.
+                if access == 0 && cr == 4 {
                     let val = e::vcpu_getgpr(slot, reg);
-                    match cr {
-                        0 if unsafe { PVH_MODE } => { e::vcpu_vmwrite(slot, 0x6800, val | 0x10); }
-                        3 => {
-                            e::vcpu_vmwrite(slot, 0x6802, val); // CR3 always (VMCS must reflect it)
-                            if unsafe { PVH_MODE } {
-                                e::log(0xDB80u64|(((n as u64)&0xffff)<<16));
-                                e::log(0xDB81u64|((val&0xffff)<<16));
-                                e::log(0xDB82u64|(((val>>16)&0xffff)<<16));
-                                e::log(0xDB83u64|(((val>>32)&0xffff)<<16));
-                                // Dump the first PML4E of the new CR3 to check it is valid.
-                                let pml4_va = rgn_va + (val & 0x000f_ffff_ffff_f000) as usize;
-                                let e0 = unsafe { core::ptr::read_volatile(pml4_va as *const u64) };
-                                let e511 = unsafe { core::ptr::read_volatile((pml4_va+511*8) as *const u64) };
-                                e::log(0xDB84u64|((e0&0xffff)<<16));
-                                e::log(0xDB85u64|(((e0>>16)&0xffff)<<16));
-                                e::log(0xDB86u64|(((e0>>32)&0xffff)<<16));
-                                e::log(0xDB87u64|(((e0>>48)&0xffff)<<16));
-                                e::log(0xDB88u64|((e511&0xffff)<<16));
-                                e::log(0xDB89u64|(((e511>>16)&0xffff)<<16));
-                                e::log(0xDB8Au64|(((e511>>32)&0xffff)<<16));
-                                e::log(0xDB8Bu64|(((e511>>48)&0xffff)<<16));
-                            }
-                        }
-                        4 => { e::vcpu_vmwrite(slot, 0x6804, val | (1u64 << 13)); }
-                        _ => {}
-                    }
+                    e::vcpu_vmwrite(slot, 0x6804, val | (1u64 << 13));
                 }
                 let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 3 } else { l } };
                 e::vcpu_vmwrite(slot, 0x681e, rip + ilen);
