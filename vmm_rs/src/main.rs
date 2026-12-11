@@ -1476,7 +1476,9 @@ pub extern "C" fn _start() -> ! {
                 let cr3v = e::vcpu_vmread(slot, 0x6802);
                 let vb = unsafe { VIRT_BASE };
                 if vb != 0 && gpa >= vb && gpa < vb + 0x1000 {
+                    if n < 40000 { e::log(0xBD00u64|(((gpa-vb) as u64 & 0xffff)<<16)); }
                     if unsafe { handle_mmio_mov(rgn_va, slot, cr3v, erip, gpa) } { continue; }
+                    e::log(0xBD01u64); // DECODE FAILED
                 }
                 let q = e::vcpu_vmread(slot, 0x6400);
                 e::log(0xA000u64 | ((gpa & 0xffff) << 16)); e::log(0xA001 | (((gpa>>16)&0xffff)<<16)); e::log(0xA002 | (((gpa>>32)&0xffff)<<16));
