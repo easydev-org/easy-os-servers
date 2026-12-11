@@ -585,7 +585,7 @@ pub extern "C" fn _start() -> ! {
                 }
             }
         }
-        if n == 42000 { e::vcpu_vmwrite(slot, 0x4004, (1u64<<13)); } // trap #GP
+        if n == 28000 { e::vcpu_vmwrite(slot, 0x4004, (1u64<<13)); } // trap #GP
         if n <= 40 { e::log(0xC700u64 | (((n as u64) & 0xffff) << 16)); e::log(0xC701u64 | ((reason & 0xffff) << 16)); }
         if (n <= 6 || (n>=3000 && n<=3010)) { let rp = e::vcpu_vmread(slot,0x681e); e::log(0xC800u64|(((n as u64)&0xffff)<<16)); e::log(0xC801u64|((reason&0xffff)<<16)); e::log(0xC802u64|((rp&0xffff)<<16)); e::log(0xC803u64|(((rp>>16)&0xffff)<<16)); }
         if reason == 0xFFFF || reason == u64::MAX {
