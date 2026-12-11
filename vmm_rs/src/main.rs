@@ -328,26 +328,25 @@ pub extern "C" fn _start() -> ! {
                         // slot 4's data, and the entry list reloads it next entry. That
                         // keeps the guest's swapgs invariant (user: GS=0/KGS=percpu) intact
                         // across every VM-exit, so the entry `swapgs` yields the right GS.
-                        let msrs: [u32;5] = [0xc0000081, 0xc0000082, 0xc0000083, 0xc0000084, 0xc0000102];
+                        // 4 syscall MSRs only. GS_BASE rides the VMCS guest field
+                        // (hardware saves/restores it). KERNEL_GS_BASE has no VMCS field
+                        // but easyos never executes `swapgs` and never uses KERNEL_GS_BASE
+                        // (GS is permanently the per-cpu base there), so the guest's
+                        // physical KERNEL_GS_BASE simply persists across VM-exit/entry —
+                        // exactly what the guest's own `swapgs` needs. Putting KGS in an
+                        // entry-load list was the bug: it forced a stale value every entry
+                        // and broke the guest's swapgs phase (GS=0 in kernel -> %gs #GP).
+                        let msrs: [u32;4] = [0xc0000081, 0xc0000082, 0xc0000083, 0xc0000084];
                         for (i,&m) in msrs.iter().enumerate() {
-                            let e0 = va + i*16;
+                            let slot0 = va + i*16;
                             unsafe {
-                                core::ptr::write_unaligned(e0 as *mut u32, m);
-                                core::ptr::write_unaligned((e0+4) as *mut u32, 0);
-                                core::ptr::write_unaligned((e0+8) as *mut u64, 0); // filled on WRMSR
+                                core::ptr::write_unaligned(slot0 as *mut u32, m);
+                                core::ptr::write_unaligned((slot0+4) as *mut u32, 0);
+                                core::ptr::write_unaligned((slot0+8) as *mut u64, 0);
                             }
                         }
-                        ok &= e::vcpu_vmwrite(slot, 0x401a, 5);      // ENTRY_MSR_LOAD_COUNT
-                        ok &= e::vcpu_vmwrite(slot, 0x401c, pa);     // ENTRY_MSR_LOAD_ADDR (host phys)
-                        // Exit-store list, 1 entry rooted at pa+64: msr(=0xc0000102)@pa+64,
-                        // data@pa+72 -> overlapping exactly with entry slot 4. Hardware
-                        // saves the physical KERNEL_GS_BASE here on each exit; entry list
-                        // reloads it. Both lists share the slot.
-                        ok &= e::vcpu_vmwrite(slot, 0x4016, 1);      // EXIT_MSR_STORE_COUNT
-                        ok &= e::vcpu_vmwrite(slot, 0x4018, pa + 64); // EXIT_MSR_STORE_ADDR
-                        // Enable the exit-store list control (bit 12 of primary exit ctls).
-                        let exi2 = e::vcpu_vmread(slot, CTL_EXIT) | (1 << 12);
-                        ok &= e::vcpu_vmwrite(slot, CTL_EXIT, exi2);
+                        ok &= e::vcpu_vmwrite(slot, 0x401a, 4);      // ENTRY_MSR_LOAD_COUNT
+                        ok &= e::vcpu_vmwrite(slot, 0x401c, pa);     // ENTRY_MSR_LOAD_ADDR
                         let ent2 = e::vcpu_vmread(slot, CTL_ENTRY) | (1 << 13);
                         ok &= e::vcpu_vmwrite(slot, CTL_ENTRY, ent2);
                         unsafe { MSR_LIST_VA = va as u64; MSR_LIST_PA = pa; }
@@ -719,15 +718,15 @@ pub extern "C" fn _start() -> ! {
                         let new = (cur & (1 << 10)) | (val & !(1u64 << 10));
                         e::vcpu_vmwrite(slot, 0x2806, new);
                     }
-                    0xc0000101 => { // GS_BASE: update the entry-MSR-load slot 4 so the
-                        // hardware loads this value at every VM-entry (the list overrides
-                        // the VMCS field, so the slot is the authoritative copy).
+                    0xc0000101 => { // GS_BASE: VMCS guest field (hardware save/restore)
                         e::vcpu_vmwrite(slot, 0x6810, val);
                         e::vcpu_setmsrshadow(slot, 0, val);
                     }
-                    0xc0000102 => { // KERNEL_GS_BASE: update entry-list slot 4 data.
+                    0xc0000102 => { // KERNEL_GS_BASE: write the PHYSICAL MSR (no VMCS
+                        // field). easyos never touches KERNEL_GS_BASE, so it persists
+                        // across exits and the guest's swapgs sees the right value.
                         e::vcpu_setmsrshadow(slot, 1, val);
-                        unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+64+8) as *mut u64, val); } }
+                        e::msr_write(0xc0000102, val);
                     }
                     0xc0000100 => { // FS_BASE
                         e::vcpu_vmwrite(slot, 0x680e, val);
@@ -735,10 +734,15 @@ pub extern "C" fn _start() -> ! {
                     }
                     // syscall MSRs: the guest owns the hardware ones (easyos userland
                     // enters via int 0x80, not syscall, so host LSTAR/STAR are unused).
-                    0xc0000081 => { e::vcpu_setmsrshadow(slot, 3, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+0+8) as *mut u64, val); } } } // STAR
-                    0xc0000082 => { e::vcpu_setmsrshadow(slot, 4, val); e::msr_write(0xc0000082, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+16+8) as *mut u64, val); } } } // LSTAR (also hw-write)
-                    0xc0000083 => { e::vcpu_setmsrshadow(slot, 5, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+32+8) as *mut u64, val); } } } // CSTAR
-                    0xc0000084 => { e::vcpu_setmsrshadow(slot, 6, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+48+8) as *mut u64, val); } } } // FMASK
+                    // Write ALL FOUR syscall MSRs to the PHYSICAL hardware MSRs. SYSCALL
+                    // reads LSTAR/STAR/FMASK; SYSRET reads STAR (CS/SS selectors) and also
+                    // needs the hardware STAR, not just the entry-load list. Writing only
+                    // the list left hardware STAR=0 -> SYSRET returned to garbage selectors
+                    // -> #GP -> bad kernel stack -> task stack guard page.
+                    0xc0000081 => { e::vcpu_setmsrshadow(slot, 3, val); e::msr_write(0xc0000081, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+0+8) as *mut u64, val); } } } // STAR
+                    0xc0000082 => { e::vcpu_setmsrshadow(slot, 4, val); e::msr_write(0xc0000082, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+16+8) as *mut u64, val); } } } // LSTAR
+                    0xc0000083 => { e::vcpu_setmsrshadow(slot, 5, val); e::msr_write(0xc0000083, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+32+8) as *mut u64, val); } } } // CSTAR
+                    0xc0000084 => { e::vcpu_setmsrshadow(slot, 6, val); e::msr_write(0xc0000084, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+48+8) as *mut u64, val); } } } // FMASK
                     _ => {
                         // Other MSRs: emulate read-back only (writing host MSRs from a
                         // guest is unsafe and usually wrong). Store nothing for now.
