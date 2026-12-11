@@ -760,7 +760,7 @@ pub extern "C" fn _start() -> ! {
                     }
                     pf_cnt += 1;
                     // Reinject as hardware exception (type 3 <<8), error code from the exit.
-                    let intr = 0x8000_0000u64 | 14u64 | (3u64<<8);
+                    let intr = 0x8000_0000u64 | (1u64<<11) | 14u64 | (3u64<<8); // valid|deliver-err|hw-exc|vec14
                     e::vcpu_vmwrite(slot, 0x4016, intr);   // VM_ENTRY_INTR_INFO
                     e::vcpu_vmwrite(slot, 0x4018, errc);    // VM_ENTRY_EXCEPTION_ERROR_CODE
                     continue;
