@@ -1030,7 +1030,7 @@ pub extern "C" fn _start() -> ! {
                 // boot). Rate: one IRQ0 per ~10 host-TSC-ms.
                 cnt_oth += 1;
                 {
-                    if unsafe { KVMCLOCK_ON } {
+                    if unsafe { KVMCLOCK_ON } && n > 25000 {
                         // Read host TSC; deliver when >= tick_interval since last tick.
                         let now = unsafe { let lo: u32; let hi: u32;
                             core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack));
