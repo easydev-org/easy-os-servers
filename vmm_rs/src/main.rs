@@ -161,14 +161,6 @@ unsafe fn virtio_mmio_access(rgn_va: usize, off: u64, is_write: bool, size: usiz
         _ => { if is_write { } else { rdval = 0; } }
     }
     if off == 0x044 && is_write { virtio_process_queue(rgn_va); }
-    if (off == 0x010 || off == 0x014 || off == 0x020 || off == 0x024) && cnt48v <= 60 {
-        cnt48v += 1;
-        e::log(0xDEE0u64|((off&0xffff)<<16));
-        e::log(0xDEE1u64|((if is_write {1u64}else{0})<<16));
-        e::log(0xDEE2u64|((val&0xffff)<<16));
-        e::log(0xDEE3u64|((rdval&0xffff)<<16));
-        e::log(0xDEE4u64|((VIRT_FSEL as u64&0xffff)<<16));
-    }
     rdval
 }
 
@@ -238,7 +230,6 @@ unsafe fn handle_mmio_mov(rgn_va: usize, slot: usize, cr3: u64, rip: u64, gpa: u
         else {
             e::vcpu_setgpr(slot, 0, v & 0xffff_ffff); // ioread32 -> EAX
             if reg_field != 0 { e::vcpu_setgpr(slot, reg_field as u64, v & 0xffff_ffff); }
-            if off == 0x010 && cnt48v <= 30 { e::log(0xDEE5u64|((e::vcpu_getgpr(slot,0)&0xffff)<<16)); }
         }
         let ilen = modrm_len(b1) + pfx;
         e::vcpu_vmwrite(slot, 0x681e, rip + ilen as u64);
