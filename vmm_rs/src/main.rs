@@ -286,13 +286,13 @@ pub extern "C" fn _start() -> ! {
         let uto = e::untyped_create(1);
         e::log(0xDE41u64 | ((uto.is_some() as u64) << 16));
         if let Some(ut) = uto {
-            let fro = e::untyped_retype_frame(ut, 0);
-            e::log(0xDE42u64 | ((fro.is_some() as u64) << 16));
-            if let Some(fr) = fro {
-                let vao = e::map_frame(fr);
+            let rgo = e::region_create_from_untyped(ut, 0, 1);
+            e::log(0xDE42u64 | ((rgo.is_some() as u64) << 16));
+            if let Some(rg) = rgo {
+                let vao = e::region_map(rg);
                 e::log(0xDE43u64 | ((vao.is_some() as u64) << 16));
                 if let Some(va) = vao {
-                    let pa = e::shared_phys(fr);
+                    let pa = e::region_phys(rg);
                     if pa != 0 && pa != u64::MAX {
                         let msrs: [u32;4] = [0xc0000081, 0xc0000082, 0xc0000083, 0xc0000084];
                         for (i,&m) in msrs.iter().enumerate() {
