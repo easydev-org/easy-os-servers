@@ -99,6 +99,7 @@ unsafe fn gva_to_gpa(rgn_va: usize, cr3: u64, va: u64) -> u64 {
 static mut MSR_LIST_VA: u64 = 0;
 static mut KVMCLOCK_GPA: u64 = 0;
 static mut KVMCLOCK_ON: bool = false;
+static mut PVH_MODE: bool = false;
 static mut TSC_DEADLINE: u64 = 0;
 static mut MSR_LIST_PA: u64 = 0;
 fn must_be_set(v: u64) -> u32 { v as u32 }
@@ -413,6 +414,7 @@ pub extern "C" fn _start() -> ! {
     e::log(0xDE62u64 | ((mode_byte as u64) << 16));
     let pvh32 = mode_byte == 1;
     if pvh32 {
+        unsafe { PVH_MODE = true; }
         // Enable CR3-load exiting for the 32->64-bit transition: the guest writes CR3 with its
         // own page tables; we must apply it to the VMCS (else entry reloads a stale CR3 and the
         // guest faults). Linux doesn't need this (already has its CR3 in the VMCS).
@@ -687,7 +689,7 @@ pub extern "C" fn _start() -> ! {
                 // Hide the KVM hypervisor: clear CPUID.1:ECX bit31 (hypervisor present) so
                 // Linux does not try kvmclock (which needs host MSRs our guest can't read).
                 if leaf == 1 {
-                    c &= !(1u32 << 31); // hypervisor present OFF (TSC clocksource; avoid kvmclock_init crash)
+                    if unsafe { PVH_MODE } { c |= 1u32 << 31; } else { c &= !(1u32 << 31); } // hypervisor present only for PVH
                     c &= !(1u32 << 21); // x2APIC
                     c &= !(1u32 << 17); // PCID: nested VMX + PCID CR3/TLB semantics are
                                         // fragile; force non-PCID CR3 so context switches
@@ -727,9 +729,11 @@ pub extern "C" fn _start() -> ! {
                 // Xen/PVH path; a KVM signature made FreeBSD fall through to a broken branch
                 // (jump to 0). Linux doesn't care (it uses its own boot_params path).
                 if leaf == 0x4000_0000 {
-                    b = 0x566e_6558; // "XenV"
-                    c = 0x6558_4d4d; // "VMMX"
-                    d = 0x4d4d_566e; // "enVM"
+                    if unsafe { PVH_MODE } {
+                        b = 0x566e_6558; c = 0x6558_4d4d; d = 0x4d4d_566e; // "XenVMMXenVMM"
+                    } else {
+                        a = 0; b = 0; c = 0; d = 0; // Linux: no hypervisor signature
+                    }
                 }
                 if leaf == 0x4000_0001 {
                     a = 0x0004_0011; // Xen 4.17 (xenver)
