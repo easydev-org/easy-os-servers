@@ -500,6 +500,7 @@ pub extern "C" fn _start() -> ! {
     e::vcpu_trapio(slot, 0x41, true);
     e::vcpu_trapio(slot, 0x42, true);
     e::vcpu_trapio(slot, 0x43, true);
+    e::vcpu_trapio(slot, 0x61, true);
     // NOTE: FS/GS/KERNEL_GS base MSRs stay INTERCEPTED. We keep the guest's values
     // in the Vcpu and the kernel loads/saves the physical KERNEL_GS_BASE around
     // vmx_enter so the guest's `swapgs` works without clobbering easyos's GS.
@@ -1172,6 +1173,31 @@ pub extern "C" fn _start() -> ! {
                     };
                     let c = cnt & 0xff;
                     let ne = (rax & !0xff) | c; e::vcpu_setgpr(slot, 0, ne);
+                }
+                // Channel 2 (0x42) + port B (0x61): FreeBSD's i8254_delay uses channel 2 gated
+                // by port B bit0, polling bit5 (OUT2). Emulate a TSC-driven channel-2 counter so
+                // DELAY() has correct duration (TSC calibration depends on it).
+                else if port == 0x42 && !is_in {
+                    let lo: u32; let hi: u32;
+                    unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
+                    let now_tsc = ((hi as u64)<<32)|lo as u64;
+                    if pit_div_first {
+                        pit_read_lo = (rax & 0xff) as u8; pit_div_first = false;
+                    } else {
+                        pit_divisor = (((rax & 0xff) as u32) << 8) | (pit_read_lo as u32);
+                        if pit_divisor == 0 { pit_divisor = 0x10000; }
+                        pit_div_first = true; pit_tsc_at_prog = now_tsc;
+                    }
+                } else if port == 0x42 && is_in {
+                    let lo: u32; let hi: u32;
+                    unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
+                    let now_tsc = ((hi as u64)<<32)|lo as u64;
+                    let elapsed = (now_tsc.wrapping_sub(pit_tsc_at_prog) as u128 * 1_193_182u128 / 2_900_000_000u128) as u64;
+                    let cnt = if pit_divisor == 0 { 0 } else { (pit_divisor as u64).wrapping_sub(elapsed % (pit_divisor as u64 + 1)) };
+                    let ne = (rax & !0xff) | (cnt & 0xff); e::vcpu_setgpr(slot, 0, ne);
+                } else if port == 0x61 && is_in {
+                    let ne = (rax & !0xff) | 0x20; // bit5 OUT2 set (counter expired/terminal count)
+                    e::vcpu_setgpr(slot, 0, ne);
                 }
                 if port == 0x70 && !is_in {
                     rtc_index = (rax & 0xff) as u8;
