@@ -656,7 +656,7 @@ pub extern "C" fn _start() -> ! {
                 // Hide the KVM hypervisor: clear CPUID.1:ECX bit31 (hypervisor present) so
                 // Linux does not try kvmclock (which needs host MSRs our guest can't read).
                 if leaf == 1 {
-                    c                     c |= 1u32 << 31; // hypervisor present ON: kvmclock for time readings= !(1u32 << 31); // hypervisor present OFF (avoid kvmclock_init crash; use TSC clocksource)
+                    c &= !(1u32 << 31); // hypervisor present OFF (TSC clocksource; avoid kvmclock_init crash)
                     c &= !(1u32 << 21); // x2APIC
                     c &= !(1u32 << 17); // PCID: nested VMX + PCID CR3/TLB semantics are
                                         // fragile; force non-PCID CR3 so context switches
