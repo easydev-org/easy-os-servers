@@ -161,7 +161,6 @@ unsafe fn virtio_mmio_access(rgn_va: usize, off: u64, is_write: bool, size: usiz
         _ => { if is_write { } else { rdval = 0; } }
     }
     if off == 0x044 && is_write { virtio_process_queue(rgn_va); }
-    if !is_write && (off == 0 || off == 4 || off == 8 || off == 0xc) && cnt48v <= 30 { e::log(0xDED0u64|((off&0xffff)<<16)); e::log(0xDED1u64|((rdval&0xffff)<<16)); }
     rdval
 }
 
@@ -186,7 +185,6 @@ unsafe fn handle_mmio_mov(rgn_va: usize, slot: usize, cr3: u64, rip: u64, gpa: u
     //  89/r  mov r32/64, r/m  8b/r  mov r/m, r32/64
     //  c6/r  mov r/m8, imm8   c7/r  mov r/m32, imm32
     //  a2/a3 mov moffs, al/eax   a0/a1 mov al/eax, moffs
-    if unsafe { VIRT_BASE } != 0 && cnt48v <= 12 { e::log(0xDEC2u64|((b0 as u64)<<16)); }
     let (is_write, size, reg_field, is_imm) = match b0 {
         0x88 => (true, 1usize, (b1>>3)&7, false),
         0x8a => (false, 1usize, (b1>>3)&7, false),
@@ -203,7 +201,6 @@ unsafe fn handle_mmio_mov(rgn_va: usize, slot: usize, cr3: u64, rip: u64, gpa: u
     // REX.W present? (0x48 prefix). We only look at the simple non-REX path here; Linux uses
     // 32-bit MMIO accesses for virtio-mmio, so size=4 is the common case.
     let off = gpa - VIRT_BASE;
-    if unsafe { VIRT_BASE } != 0 && (cnt48v <= 20) { cnt48v += 1; e::log(0xDEB8u64|((off&0xffff)<<16)); e::log(0xDEB9u64|((if is_write{1u64}else{0} | ((size as u64)<<8) | ((reg_field as u64)<<16))<<16)); }
     if is_write {
         let v = if is_imm {
             if size == 1 { b1 as u64 } else { gread(rgn_va, rip+2, 4) }
@@ -1320,7 +1317,6 @@ pub extern "C" fn _start() -> ! {
                 let cr3v0 = e::vcpu_vmread(slot, 0x6802);
                 let vb = unsafe { VIRT_BASE };
                 if vb != 0 && gpa >= vb && gpa < vb + 0x1000 {
-                    if cnt_48 <= 120 { e::log(0xDEA8u64|(((gpa-vb) as u64 & 0xffff)<<16)); e::log(0xDEA9u64|(((n as u64)&0xffff)<<16)); }
                     if unsafe { handle_mmio_mov(rgn_va, slot, cr3v0, erip0, gpa) } { continue; }
                     // Undecodable form: advance RIP past the instruction (do NOT break -> freeze).
                     let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 3 } else { l } };
