@@ -170,6 +170,7 @@ unsafe fn virtio_mmio_access(rgn_va: usize, off: u64, is_write: bool, size: usiz
 /// imm->mem. We re-read the instruction bytes from guest memory at RIP.
 unsafe fn handle_mmio_mov(rgn_va: usize, slot: usize, cr3: u64, rip: u64, gpa: u64) -> bool {
     let ipa = gva_to_gpa(rgn_va, cr3, rip);
+    if unsafe { VIRT_BASE } != 0 && cnt48v <= 6 { cnt48v += 1; e::log(0xDEC0u64|((ipa & 0xffff)<<16)); e::log(0xDEC1u64|(((ipa>>16)&0xffff)<<16)); }
     if ipa == u64::MAX { return false; }
     let base = rgn_va + (ipa as usize & 0x0fff_ffff);
     let mut b0 = core::ptr::read_volatile(base as *const u8);
@@ -183,6 +184,7 @@ unsafe fn handle_mmio_mov(rgn_va: usize, slot: usize, cr3: u64, rip: u64, gpa: u
     //  89/r  mov r32/64, r/m  8b/r  mov r/m, r32/64
     //  c6/r  mov r/m8, imm8   c7/r  mov r/m32, imm32
     //  a2/a3 mov moffs, al/eax   a0/a1 mov al/eax, moffs
+    if unsafe { VIRT_BASE } != 0 && cnt48v <= 12 { e::log(0xDEC2u64|((b0 as u64)<<16)); }
     let (is_write, size, reg_field, is_imm) = match b0 {
         0x88 => (true, 1usize, (b1>>3)&7, false),
         0x8a => (false, 1usize, (b1>>3)&7, false),
