@@ -861,7 +861,22 @@ pub extern "C" fn _start() -> ! {
                     let val = e::vcpu_getgpr(slot, reg);
                     match cr {
                         0 if unsafe { PVH_MODE } => { e::vcpu_vmwrite(slot, 0x6800, val | 0x10); }
-                        3 => { e::vcpu_vmwrite(slot, 0x6802, val); } // CR3 always (VMCS must reflect it)
+                        3 => {
+                            e::vcpu_vmwrite(slot, 0x6802, val); // CR3 always (VMCS must reflect it)
+                            if unsafe { PVH_MODE } {
+                                e::log(0xDB80u64|(((n as u64)&0xffff)<<16));
+                                e::log(0xDB81u64|((val&0xffff)<<16));
+                                e::log(0xDB82u64|(((val>>16)&0xffff)<<16));
+                                e::log(0xDB83u64|(((val>>32)&0xffff)<<16));
+                                // Dump the first PML4E of the new CR3 to check it is valid.
+                                let pml4_va = rgn_va + (val & 0x000f_ffff_ffff_f000) as usize;
+                                let e0 = unsafe { core::ptr::read_volatile(pml4_va as *const u64) };
+                                e::log(0xDB84u64|((e0&0xffff)<<16));
+                                e::log(0xDB85u64|(((e0>>16)&0xffff)<<16));
+                                e::log(0xDB86u64|(((e0>>32)&0xffff)<<16));
+                                e::log(0xDB87u64|(((e0>>48)&0xffff)<<16));
+                            }
+                        }
                         4 => { e::vcpu_vmwrite(slot, 0x6804, val | (1u64 << 13)); }
                         _ => {}
                     }
