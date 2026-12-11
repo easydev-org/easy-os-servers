@@ -293,11 +293,18 @@ pub extern "C" fn _start() -> ! {
                 core::ptr::write_unaligned((e+8) as *mut u64, 0);
             }
         }
-        e::vcpu_vmwrite(slot, 0x401a, 4);        // ENTRY_MSR_LOAD_COUNT
-        e::vcpu_vmwrite(slot, 0x401c, ml_pa);    // ENTRY_MSR_LOAD_ADDR
-        let ent2 = e::vcpu_vmread(slot, CTL_ENTRY) | (1 << 13);
-        e::vcpu_vmwrite(slot, CTL_ENTRY, ent2);
-        unsafe { MSR_LIST_VA = ml_va as u64; }
+        // NOTE: enabling the list regressed early boot (loading STAR/LSTAR=0 before
+        // the guest sets them, and the list page is inside guest RAM). Kept the
+        // scaffolding but DISABLED until the list page is placed outside EPT.
+        const ENABLE_MSR_LIST: bool = false;
+        if ENABLE_MSR_LIST {
+            e::vcpu_vmwrite(slot, 0x401a, 4);        // ENTRY_MSR_LOAD_COUNT
+            e::vcpu_vmwrite(slot, 0x401c, ml_pa);    // ENTRY_MSR_LOAD_ADDR
+            let ent2 = e::vcpu_vmread(slot, CTL_ENTRY) | (1 << 13);
+            e::vcpu_vmwrite(slot, CTL_ENTRY, ent2);
+            unsafe { MSR_LIST_VA = ml_va as u64; }
+        }
+        let _ = (ml_va, ml_pa);
     }
     ok &= e::vcpu_vmwrite(slot, CTL_ENTRY, ent as u64);
     // EPTP: EPT PML4 physical | (WB memory type 6) | (walk length 3) = bits 3-5=3.
