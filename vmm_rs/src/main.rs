@@ -425,13 +425,9 @@ pub extern "C" fn _start() -> ! {
     e::vcpu_trapio(slot, 0x41, true);
     e::vcpu_trapio(slot, 0x42, true);
     e::vcpu_trapio(slot, 0x43, true);
-    // Let L0 virtualize FS/GS/KERNEL_GS base MSRs so the guest's `swapgs` (used by
-    // syscall entry) swaps the *hardware* MSRs correctly. Emulating these in the
-    // VMM broke swapgs -> double fault at the first syscall. This must run AFTER
-    // vcpu_create (bitmap owned by the vcpu).
-    e::vcpu_msr_passthru(slot, 0xc0000100); // FS_BASE
-    e::vcpu_msr_passthru(slot, 0xc0000101); // GS_BASE
-    e::vcpu_msr_passthru(slot, 0xc0000102); // KERNEL_GS_BASE
+    // NOTE: FS/GS/KERNEL_GS base MSRs stay INTERCEPTED. We keep the guest's values
+    // in the Vcpu and the kernel loads/saves the physical KERNEL_GS_BASE around
+    // vmx_enter so the guest's `swapgs` works without clobbering easyos's GS.
 
     // ---- Exit-dispatch loop: ALL policy lives here (NOVA-style). The kernel only
     // entered the guest, captured GPRs + exit reason + qual, and returned. We read
@@ -588,14 +584,16 @@ pub extern "C" fn _start() -> ! {
                         let new = (cur & (1 << 10)) | (val & !(1u64 << 10));
                         e::vcpu_vmwrite(slot, 0x2806, new);
                     }
-                    0xc0000101 => { // GS_BASE: write VMCS GUEST_GS_BASE (0x6810), NOT host
+                    0xc0000101 => { // GS_BASE: shadow (kernel loads it into VMCS on entry)
                         e::vcpu_vmwrite(slot, 0x6810, val);
+                        e::vcpu_setmsrshadow(slot, 0, val);
                     }
-                    0xc0000102 => { // KERNEL_GS_BASE: store in guest_kernel_gs (VMCS 0x2808)
-                        e::vcpu_vmwrite(slot, 0x2808, val);
+                    0xc0000102 => { // KERNEL_GS_BASE: shadow; run() loads physical MSR so swapgs works
+                        e::vcpu_setmsrshadow(slot, 1, val);
                     }
-                    0xc0000100 => { // FS_BASE: VMCS GUEST_FS_BASE (0x680e)
+                    0xc0000100 => { // FS_BASE
                         e::vcpu_vmwrite(slot, 0x680e, val);
+                        e::vcpu_setmsrshadow(slot, 2, val);
                     }
                     _ => {
                         // Other MSRs: emulate read-back only (writing host MSRs from a
