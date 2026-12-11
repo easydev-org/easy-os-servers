@@ -133,6 +133,17 @@ static mut VIRT_LAST_AVAIL: u16 = 0;   // last consumed avail idx
 static mut VIRT_REQ_COUNT: u32 = 0;    // total block requests serviced (diagnostic)
 static mut VIRT_POLL_COUNT: u32 = 0;   // total virtio_process_queue calls (diagnostic)
 static mut DISK_PA: u64 = 0;           // phys base of the disk region (for EPT mapping)
+// ---- IOAPIC emulation ----
+// The IOAPIC MMIO page (0xFEC00000) is left UNMAPPED in EPT so guest accesses trap (reason 48).
+// We model the IOREGSEL/IOWIN window and the redirection table so we can (a) answer reads with
+// sane defaults and (b) learn the vector the guest programmed for the virtio GSI (10), which we
+// then inject to signal block-request completion. Without the completion IRQ, FreeBSD's virtio
+// driver submits its initial reads and then idles forever waiting for the interrupt.
+static mut IOAPIC_SEL: u32 = 0;
+static mut IOAPIC_REG: [u32; 0x40] = [0; 0x40];
+static mut VIRT_IRQ_PENDING: u32 = 0;  // number of completed requests awaiting an IRQ injection
+static mut VIRT_GSI: u32 = 10;         // GSI the virtio-mmio device is wired to (matches DSDT)
+static mut VIRT_IRQ_VECTOR: u32 = 0;   // vector the guest programmed in IOAPIC for VIRT_GSI
 
 /// Handle a virtio-mmio register access at offset `off` within the MMIO page. `is_write` +
 /// `size`/`val` for writes. Returns the value for reads. Mirrors the virtio-mmio v2 spec.
@@ -255,6 +266,78 @@ unsafe fn handle_mmio_mov(rgn_va: usize, slot: usize, cr3: u64, rip: u64, gpa: u
     true
 }
 
+const IOAPIC_BASE: u64 = 0xFEC0_0000;
+
+/// Model one IOAPIC MMIO access (IOREGSEL @ +0x00, IOWIN @ +0x10). We keep a register file and
+/// answer the IOAPIC ID/VER and the redirection table so FreeBSD's ioapic driver programs GSI 10
+/// for virtio. When the guest writes a redirection-table low word, we record the VECTOR it chose
+/// for that pin; virtio_completion then injects exactly that vector to signal block completion.
+unsafe fn ioapic_access(rgn_va: usize, off: u64, is_write: bool, val: u32) -> u32 {
+    let _ = rgn_va;
+    if off < 0x10 {
+        // IOREGSEL: only 8-bit index matters.
+        if is_write { IOAPIC_SEL = val & 0xff; }
+        return IOAPIC_SEL;
+    }
+    // IOWIN (offset 0x10).
+    let idx = (IOAPIC_SEL & 0xff) as usize;
+    if is_write {
+        if idx < IOAPIC_REG.len() { IOAPIC_REG[idx] = val; }
+        // Redirection-table LOW word for pin n is index 0x10 + 2*n. Bits 0..7 = vector.
+        if idx >= 0x10 && (idx & 1) == 0 {
+            let pin = ((idx - 0x10) / 2) as u32;
+            let vec = val & 0xff;
+            // Remember the vector programmed for our virtio GSI so completion can inject it.
+            if pin == VIRT_GSI && vec >= 0x20 && vec < 0xff {
+                VIRT_IRQ_VECTOR = vec;
+            }
+        }
+        val
+    } else {
+        match idx {
+            0x00 => 0x00,        // IOAPIC ID
+            0x01 => 0x0017_0011, // VER = v1.1, 24 pins (max redir 23)
+            _ => if idx < IOAPIC_REG.len() { IOAPIC_REG[idx] } else { 0 },
+        }
+    }
+}
+
+/// Decode a MOV to the IOAPIC window at `gpa`, service it through ioapic_access, advance RIP.
+unsafe fn handle_ioapic_mov(rgn_va: usize, slot: usize, cr3: u64, rip: u64, gpa: u64) -> bool {
+    let mut ipa = gva_to_gpa(rgn_va, cr3, rip);
+    if ipa == u64::MAX { ipa = rip.wrapping_sub(0xffff_ffff_8000_0000); }
+    let base = rgn_va + (ipa as usize & 0x0fff_ffff);
+    let b0r = core::ptr::read_volatile(base as *const u8);
+    let (pfx, b0) = if b0r & 0xf0 == 0x40 { (1usize, core::ptr::read_volatile((base+1) as *const u8)) } else { (0usize, b0r) };
+    let b1 = core::ptr::read_volatile((base+pfx+1) as *const u8);
+    let (is_write, reg_field, is_imm, size) = match b0 {
+        0x89 => (true, (b1>>3)&7, false, 4usize),
+        0x8b => (false, (b1>>3)&7, false, 4usize),
+        0xc7 => (true, 0u8, true, 4usize),
+        _ => return false,
+    };
+    let off = gpa - IOAPIC_BASE;
+    if is_write {
+        let v = if is_imm {
+            let imm_off = modrm_len(b1);
+            gread(rgn_va, rip + imm_off as u64, 4) as u32
+        } else {
+            e::vcpu_getgpr(slot, reg_field as u64) as u32
+        };
+        ioapic_access(rgn_va, off, true, v);
+        let ilen = (if is_imm { 2 + 4 } else { modrm_len(b1) }) + pfx;
+        e::vcpu_vmwrite(slot, 0x681e, rip + ilen as u64);
+    } else {
+        let v = ioapic_access(rgn_va, off, false, 0);
+        e::vcpu_setgpr(slot, 0, v as u64);
+        if reg_field != 0 { e::vcpu_setgpr(slot, reg_field as u64, v as u64); }
+        let ilen = modrm_len(b1) + pfx;
+        e::vcpu_vmwrite(slot, 0x681e, rip + ilen as u64);
+    }
+    let _ = size;
+    true
+}
+
 
 /// Read `n` bytes from guest physical `gpa` via the EPT identity region buffer.
 unsafe fn gread(rgn_va: usize, gpa: u64, n: usize) -> u64 {
@@ -352,6 +435,10 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
         let used_slot = (gread(rgn_va, used+2, 2) as u16) as u64;
         gwrite(rgn_va, used + 4 + (used_slot % qnum as u64)*8, 4, head as u64);
         gwrite(rgn_va, used + 4 + (used_slot % qnum as u64)*8 + 4, 4, total_read as u64);
+        // A request completed: signal a virtio completion interrupt (unless suppressed by the
+        // device's InterruptStatus/ACK or the guest masked this GSI). We bump a counter and let
+        // the main loop inject the vector when the guest is ready (IF=1, IDT valid).
+        VIRT_IRQ_PENDING = VIRT_IRQ_PENDING.wrapping_add(1);
         gwrite(rgn_va, used + 2, 2, used_slot.wrapping_add(1) as u64);
         VIRT_LAST_AVAIL = VIRT_LAST_AVAIL.wrapping_add(1);
     }
@@ -502,7 +589,12 @@ pub extern "C" fn _start() -> ! {
             let pd_i = ((base_i >> 21) & 0x1ff) as usize;
             wr(rgn_va + EPT_PDPT + pdpt_i*8, (rgn_pa + L_PD as u64) | EPT_R | EPT_W | EPT_X);
             wr(rgn_va + L_PD + pd_l*8, (rgn_pa + L_PT as u64) | EPT_R | EPT_W | EPT_X);
-            wr(rgn_va + L_PD + pd_i*8, (rgn_pa + L_PT_IO as u64) | EPT_R | EPT_W | EPT_X);
+            // IOAPIC (0xFEC00000) is left UNMAPPED in EPT (pd_i entry stays 0) so every access
+            // traps to reason 48, where handle_ioapic_mov() models IOREGSEL/IOWIN + the redirection
+            // table. This lets us LEARN the vector FreeBSD programs for the virtio GSI (10) and
+            // inject the block-completion interrupt. The LAPIC page stays mapped (guest reads/writes
+            // it natively for its timer/EOI).
+            let _ = pd_i;
             // REAL LAPIC / IOAPIC device model. 1:1 physical backing pages the guest reads; writes
             // are serviced by our userspace model (see reason 48). Start RW so APIC init reads work;
             // the timer path injects interrupts on real TSC deadlines.
@@ -994,6 +1086,20 @@ pub extern "C" fn _start() -> ! {
         // Poll the virtio backing-page queue every exit: writes (queue addresses, avail idx, notify)
         // land in the RW backing page without trapping, so service them here each iteration.
         if unsafe { VIRT_BASE } != 0 { unsafe { virtio_process_queue(rgn_va); } }
+        // Virtio completion interrupt: if requests completed and the guest is ready (valid IDT,
+        // interrupts enabled, and it programmed a vector for our GSI in the IOAPIC), inject it.
+        if unsafe { VIRT_IRQ_PENDING } != 0 && unsafe { PVH_MODE } {
+            let guest_if = (e::vcpu_vmread(slot, 0x6820) & (1<<9)) != 0;
+            let idt_ok = e::vcpu_vmread(slot, 0x6818) != 0;
+            let vec = unsafe { VIRT_IRQ_VECTOR };
+            if guest_if && idt_ok && vec >= 0x20 && vec < 0xff {
+                // Honor a pending VM-entry interrupt-info already set by the timer path.
+                if e::vcpu_vmread(slot, 0x4016) & (1u64<<31) == 0 {
+                    e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | (vec as u64));
+                    unsafe { VIRT_IRQ_PENDING = 0; }
+                }
+            }
+        }
         unsafe { if KVMCLOCK_ON && (n % 8 == 0) { update_kvmclock(rgn_va, KVMCLOCK_GPA); } }
         let _ = kc_tick; kc_tick = kc_tick.wrapping_add(1);
         if n % 2000 == 0 {
@@ -1633,6 +1739,13 @@ pub extern "C" fn _start() -> ! {
                 let gpa = e::vcpu_vmread(slot, 0x2400);
                 let erip0 = e::vcpu_vmread(slot, 0x681e);
                 let cr3v0 = e::vcpu_vmread(slot, 0x6802);
+                // IOAPIC window (0xFEC00000) is unmapped in EPT -> model it here.
+                if gpa >= IOAPIC_BASE && gpa < IOAPIC_BASE + 0x1000 {
+                    if unsafe { handle_ioapic_mov(rgn_va, slot, cr3v0, erip0, gpa) } { continue; }
+                    let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 4 } else { l } };
+                    e::vcpu_vmwrite(slot, 0x681e, erip0 + ilen);
+                    continue;
+                }
                 let vb = unsafe { VIRT_BASE };
                 if vb != 0 && gpa >= vb && gpa < vb + 0x1000 {
                     if unsafe { handle_mmio_mov(rgn_va, slot, cr3v0, erip0, gpa) } { continue; }
