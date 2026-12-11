@@ -588,7 +588,12 @@ pub extern "C" fn _start() -> ! {
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
     // Preemption timer: Linux needs it (idle driver ticks); PVH must NOT use it during the
     // 32->64-bit transition (it livelocks the stub: every exit is the timer at the same RIP).
-    let pin = ctl(1 << 6, pin_msr); // preempt timer ON for all (PVH uses it to drive LAPIC/timer updates)
+    // Preemption timer: Linux needs it (idle/timer ticks). PVH (FreeBSD/NetBSD) early boot must
+    // run natively through pmap_bootstrap's mov-cr3/EFER sequence with NO asynchronous VM-exit;
+    // a timer exit there disturbs the CR3/pmap state and ends in a triple fault. Disable the
+    // timer outright for PVH by NOT setting PIN bit6 (changing only the timer value did not stop
+    // it under nested KVM). PVH boot still exits on CPUID/MSR/IO, so it makes progress.
+    let pin = if pvh_early { ctl(0, pin_msr) } else { ctl(1 << 6, pin_msr) };
     let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
     let ent = ctl((1 << 9) | (1 << 15), entry_msr); // IA-32e
 
