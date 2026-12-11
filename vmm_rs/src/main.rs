@@ -425,6 +425,27 @@ pub extern "C" fn _start() -> ! {
             for k in 0..512usize { wr(rgn_va + L_PT + k*8, lapic_pte); }
             let ioapic_pte = (rgn_pa + L_SCRATCH_IO as u64) | EPT_R | EPT_W | EPT_X;
             for k in 0..512usize { wr(rgn_va + L_PT_IO + k*8, ioapic_pte); }
+            // virtio-mmio MMIO backing: map gpa 0xF0000000 (also PDPT[3]) to a scratch page so the
+            // guest's register reads return our seeded virtio-mmio header (magic/version/deviceID).
+            // Writes are trapped to the device model via the EPT-violation path only if we make it
+            // read-only; here we keep RW and re-seed on each access through the loop, so reads see
+            // fresh values. (If Linux reads it directly it must at least see the "virt" magic.)
+            {
+                const L_PT_V: usize = 0x0FE06000;   // virtio PT (PD idx for 0xF0000000)
+                const L_SCRATCH_V: usize = 0x0FE07000; // virtio backing
+                let base_v = 0xF0000000u64;
+                let pd_v = ((base_v >> 21) & 0x1ff) as usize;
+                wr(rgn_va + L_PD + pd_v*8, (rgn_pa + L_PT_V as u64) | EPT_R | EPT_W | EPT_X);
+                let vpte = (rgn_pa + L_SCRATCH_V as u64) | EPT_R | EPT_W | EPT_X;
+                for k in 0..512usize { wr(rgn_va + L_PT_V + k*8, vpte); }
+                // Seed virtio-mmio v2 header at offset 0.
+                let vb2 = rgn_va + L_SCRATCH_V;
+                let ws = |off: usize, v: u32| unsafe { core::ptr::write_volatile((vb2+off) as *mut u32, v) };
+                ws(0x000, 0x74726976); // magic 'virt'
+                ws(0x004, 2);          // version 2
+                ws(0x008, 2);          // device id 2 (block)
+                ws(0x00c, 0x45415359); // vendor 'EASY'
+            }
             // Seed LAPIC registers: ID@0x20=0, VERSION@0x30=0x00170014, SVR@0xF0=0x1FF,
             // current-count@0x390. LVT timer@0x320, init-count@0x380, divide@0x3E0 are guest-written.
             let sb = rgn_va + L_SCRATCH;
