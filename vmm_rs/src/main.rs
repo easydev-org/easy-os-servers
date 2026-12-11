@@ -1164,13 +1164,28 @@ pub extern "C" fn _start() -> ! {
                 // keeps the no-signature leaf (it uses its own boot path and is already green).
                 if leaf == 0x4000_0000 {
                     if unsafe { PVH_MODE } {
-                        a = 0x4000_0001;                     // max hypervisor leaf
+                        // Max hypervisor leaf MUST be >= 0x40000010 so FreeBSD's
+                        // lapic_calibrate_timer takes the KVM "TSC frequency" fast path
+                        // (`cmp hv_high,0x40000010; jb <statistical calibration>`) instead of the
+                        // statistical calibration that fails under our emulation and spins.
+                        a = 0x4000_0010;
                         b = 0x4b4d_564b;                     // "KVMK"
                         c = 0x564b_4d56;                     // "VMKV"
                         d = 0x0000_004d;                     // "M"
                     } else {
                         a = 0; b = 0; c = 0; d = 0;
                     }
+                }
+                // KVM CPUID leaf 0x40000010: TSC frequency (EAX, kHz) and LAPIC bus frequency
+                // (EBX, kHz). FreeBSD uses this to program the LAPIC timer directly instead of
+                // measuring it. Match the TSC we advertise via 0x15/0x16 (2.9 GHz) and a 100 MHz
+                // LAPIC bus (what qemu's emulated LAPIC reports), so calibration is skipped.
+                if leaf == 0x4000_0010 {
+                    if unsafe { PVH_MODE } {
+                        a = 2_900_000;   // TSC 2.9 GHz in kHz
+                        b = 100_000;     // LAPIC bus 100 MHz in kHz
+                        c = 0; d = 0;
+                    } else { a = 0; b = 0; c = 0; d = 0; }
                 }
                 if leaf == 0x4000_0001 {
                     if unsafe { PVH_MODE } {
