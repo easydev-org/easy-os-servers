@@ -1259,6 +1259,15 @@ pub extern "C" fn _start() -> ! {
                 // Extended-topology leaves (0xB/0x1F): report "not present" (all zero) so
                 // detect_extended_topology() terminates instead of looping on our values.
                 if leaf == 0xb || leaf == 0x1f || leaf == 0x21 { a=0; b=0; c=0; d=0; }
+                // Deterministic-cache leaf 4: we run a SINGLE vCPU, but the host CPUID passthrough
+                // reports the L0 host's many cores in EAX[31:26] (cores-1). NetBSD's
+                // x86_cpu_topology then builds bit masks from that count and divides by zero
+                // (observed #DE at 0x8025a830). For PVH, report "no more caches" (EAX=0) so the
+                // cache/topology enumeration terminates cleanly with a 1-core view.
+                if leaf == 4 && unsafe { PVH_MODE } { a = 0; b = 0; c = 0; d = 0; }
+                // Leaf 0x80000008: EAX[7:0]=physical addr bits, ECX[7:0]=NC (cores-1). Clamp NC to 0
+                // (1 core) for PVH so the topology code sees a consistent single-core machine.
+                if leaf == 0x8000_0008 && unsafe { PVH_MODE } { c &= !0xffu32; }
                 if leaf == 0xd { a=0; b=0; c=0; d=0; } // no XSAVE state enumeration
                 if leaf == 5 { a=0; b=0; c=0; d=0; } // no MONITOR/MWAIT (MWAIT doesn't VM-exit -> guest freeze)
                 if leaf == 0x15 { a = 1; b = 100; c = 29_000_000; d = 0; } // TSC=29MHz*100=2.9GHz for all guests
