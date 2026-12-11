@@ -857,7 +857,16 @@ pub extern "C" fn _start() -> ! {
                 let port = ((q >> 16) & 0xffff) as u16;
                 let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 1 } else { l } };
                 let rax = e::vcpu_getgpr(slot, 0);
-                if port == 0x43 && !is_in {
+                // COM1 (0x3f8-0x3ff) serial passthrough: the guest kernel and its
+                // userspace write the serial console via `out` to 0x3f8. Without this
+                // the bytes were silently discarded and no guest output ever appeared.
+                // This is what makes `Run /init` / `[init] Hello ...` visible.
+                if !is_in && port >= 0x3f8 && port <= 0x3ff {
+                    if port == 0x3f8 {
+                        e::console_put((rax & 0xff) as u8);
+                    }
+                    // 0x3f9..0x3ff (IER/IIR/LCR/MCR/LSR/MSR/SCR) are ignored.
+                } else if port == 0x43 && !is_in {
                     // control word: select channel 0 (bits 6-7=00) and mode
                     pit_latch = ((rax >> 6) & 0x3) as u8; // 0 = channel 0 latch cmd
                 } else if port == 0x40 && !is_in {
