@@ -579,6 +579,9 @@ pub extern "C" fn _start() -> ! {
                     e::log(0xC602u64|((s4&0xffff)<<16)); e::log(0xC603u64|(((s4>>16)&0xffff)<<16));
                     e::log(0xC604u64|(((s4>>32)&0xffff)<<16)); e::log(0xC605u64|(((s4>>48)&0xffff)<<16));
                     e::log(0xC606u64|((rip&0xffff)<<16));
+                    let cr2 = e::vcpu_exitinfo(slot, 30);
+                    e::log(0xC607u64|((cr2&0xffff)<<16)); e::log(0xC608u64|(((cr2>>16)&0xffff)<<16));
+                    e::log(0xC609u64|(((cr2>>32)&0xffff)<<16)); e::log(0xC60Au64|(((cr2>>48)&0xffff)<<16));
                 }
             }
         }
