@@ -800,6 +800,8 @@ pub extern "C" fn _start() -> ! {
                 // KVM/Hyper-V "TSC frequency in KHz" leaf (0x40000010). FreeBSD's LAPIC
                 // calibration reads EBX from here to size lapic_timer_frequency; returning 0
                 // made it divide by zero (trap 18). Report the real ~2.9 GHz TSC.
+                if leaf == 0x4000_0010 { e::log(0xDBB0u64); }
+                if leaf == 0x4000_0000 { e::log(0xDBB1u64); }
                 if leaf == 0x4000_0010 {
                     // TSC frequency. FreeBSD's LAPIC calibration reads EBX here (cmp %ebx);
                     // set both EAX and EBX to the ~2.9 GHz rate in KHz so no divide-by-zero.
