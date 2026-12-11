@@ -573,6 +573,11 @@ pub extern "C" fn _start() -> ! {
                 e::log(0xDB20u64|((b0&0xffff)<<16)); e::log(0xDB21u64|(((b0>>16)&0xffff)<<16));
                 e::log(0xDB22u64|(((b0>>32)&0xffff)<<16)); e::log(0xDB23u64|(((b0>>48)&0xffff)<<16));
                 e::log(0xDB24u64|((b1&0xffff)<<16)); e::log(0xDB25u64|(((b1>>16)&0xffff)<<16));
+                let b2 = unsafe { core::ptr::read_volatile((rgn_va + kcg as usize + 16) as *const u64) };
+                let b3 = unsafe { core::ptr::read_volatile((rgn_va + kcg as usize + 24) as *const u64) };
+                e::log(0xDB26u64|((b2&0xffff)<<16)); e::log(0xDB27u64|(((b2>>16)&0xffff)<<16));
+                e::log(0xDB28u64|(((b2>>32)&0xffff)<<16)); e::log(0xDB29u64|(((b2>>48)&0xffff)<<16));
+                e::log(0xDB2Au64|((b3&0xffff)<<16)); e::log(0xDB2Bu64|(((b3>>16)&0xffff)<<16));
             }
         }
         if (n <= 6 || (n>=3000 && n<=3010)) { let rp = e::vcpu_vmread(slot,0x681e); e::log(0xC800u64|(((n as u64)&0xffff)<<16)); e::log(0xC801u64|((reason&0xffff)<<16)); e::log(0xC802u64|((rp&0xffff)<<16)); e::log(0xC803u64|(((rp>>16)&0xffff)<<16)); }
