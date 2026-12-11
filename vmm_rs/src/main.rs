@@ -131,6 +131,7 @@ static mut VIRT_QUED: u64 = 0;         // guest physical addr of used ring
 static mut VIRT_QREADY: u32 = 0;
 static mut VIRT_LAST_AVAIL: u16 = 0;   // last consumed avail idx
 static mut VIRT_REQ_COUNT: u32 = 0;    // total block requests serviced (diagnostic)
+static mut VIRT_POLL_COUNT: u32 = 0;   // total virtio_process_queue calls (diagnostic)
 static mut DISK_PA: u64 = 0;           // phys base of the disk region (for EPT mapping)
 
 /// Handle a virtio-mmio register access at offset `off` within the MMIO page. `is_write` +
@@ -277,6 +278,17 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
     let b = rgn_va + L_SCRATCH_V;
     let r32 = |off: usize| core::ptr::read_volatile((b + off) as *const u32) as u64;
     let qnum = r32(0x038) as u32;
+    // Periodic state snapshot (cheap; every ~4096 polls) to see queue setup progress.
+    VIRT_POLL_COUNT = VIRT_POLL_COUNT.wrapping_add(1);
+    if VIRT_POLL_COUNT % 4096 == 0 {
+        e::log(0xBE00u64 | (((VIRT_POLL_COUNT) & 0xffff) << 16));
+        e::log(0xBE01u64 | ((qnum as u64 & 0xffff) << 16));          // QueueNum
+        e::log(0xBE02u64 | ((r32(0x044) as u64 & 0xffff) << 16));    // QueueReady
+        e::log(0xBE03u64 | ((r32(0x050) as u64 & 0xffff) << 16));    // Status
+        e::log(0xBE04u64 | (((r32(0x080)) & 0xffff) << 16));         // desc lo
+        e::log(0xBE05u64 | (((r32(0x090)) & 0xffff) << 16));         // avail lo
+        e::log(0xBE06u64 | (((r32(0x0a0)) & 0xffff) << 16));         // used lo
+    }
     if qnum == 0 || (r32(0x044) & 1) == 0 { return; }
     let qdesc = r32(0x080) | (r32(0x084) << 32);
     let avail = r32(0x090) | (r32(0x094) << 32);
