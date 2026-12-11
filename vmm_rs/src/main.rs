@@ -702,6 +702,10 @@ pub extern "C" fn _start() -> ! {
                     c &= !(1u32 << 26);
                     c &= !(1u32 << 27);
                     c &= !(1u32 << 28);
+                    // Force a single logical processor: EBX[23:16] = logical cpu count, EBX[31:24]
+                    // = initial APIC id. We expose ONE vCPU; if EBX claims more, FreeBSD/NetBSD try
+                    // SMP bring-up (AP trampoline + SIPI) that triple-faults with no LAPIC model.
+                    b = (b & 0x0000_ffff) | (1u32 << 16); // logical processors = 1
                 }
                 if leaf == 1 { e::log(0xDB50u64|(((d as u64)&0xffff)<<16)); }
                 // Clear INVPCID (CPUID.7:0 EBX bit10): nested VMX here does not permit the
