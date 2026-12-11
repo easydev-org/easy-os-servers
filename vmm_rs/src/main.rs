@@ -943,7 +943,7 @@ pub extern "C" fn _start() -> ! {
                     let vec = (lvt & 0xff) as u64;
                     if cnt_oth == 64 || cnt_oth == 128 || cnt_oth == 192 {
                         e::log(0xDC00u64|(((cnt_oth as u64)&0xffff)<<16));
-                        e::log(0xDC01u64|((lvt&0xffff)<<16)); e::log(0xDC02u64|(((lvt>>16)&0xffff)<<16));
+                        e::log(0xDC01u64|((lvt as u64 & 0xffff)<<16)); e::log(0xDC02u64|(((lvt as u64>>16)&0xffff)<<16));
                     }
                     if vec >= 0x20 && vec < 0xf0 && (cnt_oth & 0x3f) == 0 {
                         // type 0 (external interrupt), vector=vec, valid bit 31.
