@@ -1254,7 +1254,7 @@ pub extern "C" fn _start() -> ! {
                 e::log(0xE104u64 | ((rip & 0xffff) << 16)); e::log(0xE105 | (((rip>>16)&0xffff)<<16)); e::log(0xE106 | (((rip>>32)&0xffff)<<16));
                 {
                     let c = cr3 & !0xfffu64;
-                    let rdw = |g: u64| -> u64 { core::ptr::read_volatile((rgn_va + (g as usize & 0x0fff_ffff)) as *const u64) };
+                    let rdw = |g: u64| -> u64 { unsafe { core::ptr::read_volatile((rgn_va + (g as usize & 0x0fff_ffff)) as *const u64) } };
                     let i4=((rip>>39)&0x1ff) as u64; let i3=((rip>>30)&0x1ff) as u64; let i2=((rip>>21)&0x1ff) as u64;
                     let e4=rdw(c+i4*8); let e3=if e4&1!=0 {rdw((e4&0xf_ffff_ffff_f000)+i3*8)}else{0};
                     let e2=if e3&1!=0&&e3&0x80==0 {rdw((e3&0xf_ffff_ffff_f000)+i2*8)}else{0};
