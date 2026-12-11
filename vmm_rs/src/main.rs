@@ -304,13 +304,13 @@ pub extern "C" fn _start() -> ! {
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
     // Preemption timer: Linux needs it (idle driver ticks); PVH must NOT use it during the
     // 32->64-bit transition (it livelocks the stub: every exit is the timer at the same RIP).
-    let pin = if pvh_early { ctl(0, pin_msr) } else { ctl(1 << 6, pin_msr) };
+    let pin = ctl(1 << 6, pin_msr); // preemption timer ON for all (PVH uses it to drive LAPIC count updates)
     let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
     let ent = ctl((1 << 9) | (1 << 15), entry_msr); // IA-32e
 
     let mut ok = true;
     ok &= e::vcpu_vmwrite(slot, CTL_PIN, pin as u64);
-    ok &= e::vcpu_vmwrite(slot, 0x482e, 0x4000); // preempt timer
+    ok &= e::vcpu_vmwrite(slot, 0x482e, 0x1000000); // preempt timer (~5.7ms @2.9GHz)
     ok &= e::vcpu_vmwrite(slot, CTL_PRIMARY, pri as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_SECONDARY, sec as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_EXIT, exi as u64);
@@ -1339,7 +1339,7 @@ pub extern "C" fn _start() -> ! {
                     e::log(0xC812u64 | (((rp >> 16) & 0xffff) << 16));
                     e::log(0xC813u64 | (((rp >> 32) & 0xffff) << 16));
                 }
-                e::vcpu_vmwrite(slot, 0x482e, 0x4000);
+                e::vcpu_vmwrite(slot, 0x482e, 0x1000000);
             }
             1 => {
                 // External interrupt exit: no emulated PIC delivered it; ignore and resume
