@@ -564,7 +564,7 @@ pub extern "C" fn _start() -> ! {
         n += 1;
         unsafe { if KVMCLOCK_ON && (n % 8 == 0) { update_kvmclock(rgn_va, KVMCLOCK_GPA); } }
         let _ = kc_tick; kc_tick = kc_tick.wrapping_add(1);
-        if n % 8 == 0 {
+        if n % 200 == 0 {
             for kk in 0..8 {
                 let idx = (ring_i + RING - 4 + kk) % RING;
                 let r = ring[idx];
