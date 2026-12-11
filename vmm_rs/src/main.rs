@@ -717,14 +717,27 @@ pub extern "C" fn _start() -> ! {
                 // KVM paravirt: advertise the KVM signature + kvmclock. easyemu/CH do this so the
                 // guest reads wall time from a shared pvclock struct (MSR) instead of depending on a
                 // periodic timer tick — the exact wall that freezes jiffies at hung_task here.
+                // Hypervisor CPUID: present the XEN signature ("XenVMMXenVMM"). PVH-booted
+                // FreeBSD/NetBSD guests probe for it (leaf 0x40000000..0x4000feff) and take the
+                // Xen/PVH path; a KVM signature made FreeBSD fall through to a broken branch
+                // (jump to 0). Linux doesn't care (it uses its own boot_params path).
                 if leaf == 0x4000_0000 {
-                    // EBX:ECX:EDX = "KVMKVMKVM\0"
-                    b = 0x4b4d_564b; c = 0x564b_4d56; d = 0x0000_004d;
+                    b = 0x566e_6558; // "XenV"
+                    c = 0x6558_4d4d; // "VMMX"
+                    d = 0x4d4d_566e; // "enVM"
                 }
                 if leaf == 0x4000_0001 {
-                    // EAX feature bits: CLOCKSOURCE(0) + CLOCKSOURCE2(3) + CLOCKSOURCE_STABLE(24)
-                    a = (1 << 0) | (1 << 3) | (1 << 24);
+                    a = 0x0004_0011; // Xen 4.17 (xenver)
                     b = 0; c = 0; d = 0;
+                }
+                // Xen leaves used by early PVH: 0x40000002 (extra), 0x40000003 (features).
+                if leaf == 0x4000_0002 {
+                    a = 0x0000_0005; // major=0, minor=5
+                    b = 0; c = 0; d = 0;
+                }
+                if leaf == 0x4000_0003 {
+                    // XEN_CPUID_FEAT flags: report a modest feature set (PV, timers).
+                    a = 0; b = 0; c = 0; d = 0;
                 }
                 e::vcpu_setgpr(slot, RAX, a as u64);
                 e::vcpu_setgpr(slot, RBX, b as u64);
