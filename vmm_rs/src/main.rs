@@ -1312,6 +1312,7 @@ pub extern "C" fn _start() -> ! {
                 let erip0 = e::vcpu_vmread(slot, 0x681e);
                 let cr3v0 = e::vcpu_vmread(slot, 0x6802);
                 let vb = unsafe { VIRT_BASE };
+                if cnt_48 <= 80 { e::log(0xBD00u64|((gpa&0xffff)<<16)); e::log(0xBD01u64|(((gpa>>16)&0xffff)<<16)); e::log(0xBD02u64|(((gpa>>32)&0xffff)<<16)); }
                 if vb != 0 && gpa >= vb && gpa < vb + 0x1000 {
                     if unsafe { handle_mmio_mov(rgn_va, slot, cr3v0, erip0, gpa) } { continue; }
                     // Undecodable form: advance RIP past the instruction (do NOT break -> freeze).
