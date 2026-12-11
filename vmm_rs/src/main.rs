@@ -503,13 +503,18 @@ pub extern "C" fn _start() -> ! {
         let base = rgn_va + gpa as usize;
         let w32 = |o: usize, v: u32| core::ptr::write_volatile((base+o) as *mut u32, v);
         let w64 = |o: usize, v: u64| core::ptr::write_volatile((base+o) as *mut u64, v);
-        w32(0, 0xffff_ffff);        // version: odd = update in progress
-        w64(8, tsc);                // tsc_timestamp
-        w64(16, tsc);               // system_time (raw ticks; mul converts)
-        w32(24, mul);               // tsc_to_system_mul
+        // Seqlock: bump version odd (update), write fields, bump even (stable). Start from the
+        // current value if already initialized.
+        let ver = core::ptr::read_volatile(base as *const u32);
+        w32(0, ver.wrapping_add(1)); // odd: in progress
+        w64(8, tsc);                 // tsc_timestamp
+        w64(16, tsc);                // system_time (raw ticks; mul converts)
+        w32(24, mul);                // tsc_to_system_mul
         core::ptr::write_volatile((base+28) as *mut u8, 0u8); // tsc_shift = 0
-        core::ptr::write_volatile((base+29) as *mut u8, 0u8); // flags
-        w32(0, 1);                  // version: even = stable (0 was never used, 1 is odd-> use 0)
+        core::ptr::write_volatile((base+29) as *mut u8, 0u8); // flags (0 = none)
+        core::ptr::write_volatile((base+30) as *mut u8, 0u8);
+        core::ptr::write_volatile((base+31) as *mut u8, 0u8);
+        w32(0, ver.wrapping_add(2)); // even: stable
     }
     let mut kc_tick = 0u32;
     for _ in 0..300000 {
