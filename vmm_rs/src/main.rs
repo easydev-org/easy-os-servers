@@ -482,7 +482,10 @@ pub extern "C" fn _start() -> ! {
                 // Clear INVPCID (CPUID.7:0 EBX bit10): nested VMX here does not permit the
                 // INVPCID instruction -> #UD in native_flush_tlb_global. Linux then uses
                 // the legacy CR4.PGE TLB-flush path.
-                if leaf == 7 && sub == 0 { b &= !(1u32 << 10); }
+                if leaf == 7 && sub == 0 {
+                    b &= !(1u32 << 10); // INVPCID (nested VMX #UD)
+                    b &= !(1u32 << 0);  // FSGSBASE (rdfsbase/rdgsbase -> #UD in current_save_fsgs)
+                }
                 // Extended-topology leaves (0xB/0x1F): report "not present" (all zero) so
                 // detect_extended_topology() terminates instead of looping on our values.
                 if leaf == 0xb || leaf == 0x1f || leaf == 0x21 { a=0; b=0; c=0; d=0; }
@@ -772,15 +775,12 @@ pub extern "C" fn _start() -> ! {
                 cnt_oth += 1;
                 if cnt_oth <= 30 { let rp = e::vcpu_vmread(slot, 0x681e); e::log(0xCC00u64 | ((rp & 0xffff) << 16)); e::log(0xCC01u64 | (((rp>>16)&0xffff)<<16)); e::log(0xCC02u64 | (((rp>>32)&0xffff)<<16)); e::log(0xCC03u64 | (((rp>>48)&0xffff)<<16)); }
                 // Periodic tick: inject IRQ0 (vector 0x20 after 8259 remap) if guest IF=1.
-                // Deliver a periodic timer interrupt (vector 0x20 = IRQ0 after PIC
-                // remap) whenever the guest has IF set, so jiffies advances and the
-                // delay-calibration / time-based waits complete. The catch-all IDT
-                // gate makes a mis-vectored IRQ harmless.
+                // Periodic timer tick (vector 0x20) so jiffies advances for
+                // time-based waits. Catch-all IDT gate makes a mis-vector harmless.
                 cnt_oth += 1;
+                if cnt_oth > 2000 && tick_cnt < 20 { tick_cnt += 1; let rp = e::vcpu_vmread(slot, 0x681e); let rv = e::vcpu_getgpr(slot, 0); e::log(0xCB08u64 | (((rv>>20)&0xffff) << 16)); e::log(0xCB00u64 | ((rp & 0xffff) << 16)); e::log(0xCB01u64 | (((rp>>16)&0xffff)<<16)); e::log(0xCB02u64 | (((rp>>32)&0xffff)<<16)); e::log(0xCB03u64 | (((rp>>48)&0xffff)<<16)); }
                 if (e::vcpu_vmread(slot, 0x6820) & 0x200) != 0 {
                     e::vcpu_vmwrite(slot, 0x4016, 0x8000_0020);
-                    tick_cnt += 1;
-                    if tick_cnt <= 3 || tick_cnt % 5000 == 0 { e::log(0xCB00u64 | (((tick_cnt as u64) & 0xffff) << 16)); }
                 }
                 e::vcpu_vmwrite(slot, 0x482e, 0x40000);
             }
