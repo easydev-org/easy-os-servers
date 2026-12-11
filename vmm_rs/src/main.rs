@@ -252,20 +252,28 @@ unsafe fn gwrite(rgn_va: usize, gpa: u64, n: usize, val: u64) {
 /// a 16-byte virtio_blk_req header (type@0, sector@8), the second is the data buffer, the third
 /// is a 1-byte status. Servicing READ and WRITE is enough to mount a rootfs.
 unsafe fn virtio_process_queue(rgn_va: usize) {
-    if VIRT_QREADY == 0 || VIRT_QDESC == 0 { return; }
-    let avail = VIRT_QAVAIL;
-    let avail_idx = gread(rgn_va, avail + 2, 2) as u16; // avail->idx at offset 2
-    while VIRT_LAST_AVAIL != avail_idx {
-        let slot = (VIRT_LAST_AVAIL as u64) % (VIRT_QNUM_MAX as u64);
-        // avail->ring[slot] at offset 4 + slot*2
+    // Queue state is written by the guest directly into the RW backing page (L_SCRATCH_V); read it
+    // from there (the globals are not updated because writes don't trap). Layout (virtio-mmio v2):
+    //   0x030 QueueNumMax(RO)/QueueNum   0x038 QueueReady   0x080/0x084 QueueDesc  0x090/0x094 QueueAvail
+    //   0x0a0/0x0a4 QueueUsed
+    const L_SCRATCH_V: usize = 0x0FE07000;
+    let b = rgn_va + L_SCRATCH_V;
+    let r32 = |off: usize| core::ptr::read_volatile((b + off) as *const u32) as u64;
+    let qnum = r32(0x030) as u32;
+    if qnum == 0 || (r32(0x038) & 1) == 0 { return; }
+    let qdesc = r32(0x080) | (r32(0x084) << 32);
+    let avail = r32(0x090) | (r32(0x094) << 32);
+    let used  = r32(0x0a0) | (r32(0x0a4) << 32);
+    if qdesc == 0 || avail == 0 || used == 0 { return; }
+    let avail_idx = gread(rgn_va, avail + 2, 2) as u16;
+    while (VIRT_LAST_AVAIL as u16) != avail_idx {
+        let slot = (VIRT_LAST_AVAIL as u64) % (qnum as u64);
         let head = gread(rgn_va, avail + 4 + slot*2, 2) as u16;
-        // Walk descriptor chain.
         let mut d = head as u64;
         let mut hdr: u64 = 0; let mut datap: u64 = 0; let mut datal: u32 = 0; let mut statusp: u64 = 0;
-        let mut idx = 0u32;
-        let mut total_read = 0u32;
+        let mut idx = 0u32; let mut total_read = 0u32;
         loop {
-            let de = VIRT_QDESC + d*16;
+            let de = qdesc + d*16;
             let addr = gread(rgn_va, de, 8);
             let len  = gread(rgn_va, de+8, 4) as u32;
             let flags= gread(rgn_va, de+12, 2) as u16;
@@ -275,36 +283,32 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
             else if !is_write && datap == 0 { datap = addr; datal = len; }
             else if is_write { statusp = addr; }
             total_read += len;
-            if flags & 1 == 0 { break; } // no NEXT
+            if flags & 1 == 0 { break; }
             d = next as u64; idx += 1;
         }
-        // Parse the block request header at `hdr`.
         let req_type = gread(rgn_va, hdr, 4) as u32;
         let sector   = gread(rgn_va, hdr+8, 8);
-        const VIRTIO_BLK_T_IN: u32 = 0;   // read from disk
-        const VIRTIO_BLK_T_OUT: u32 = 1;  // write to disk
+        const VIRTIO_BLK_T_IN: u32 = 0;
+        const VIRTIO_BLK_T_OUT: u32 = 1;
         if req_type == VIRTIO_BLK_T_IN {
             let src = DISK_VA + (sector as usize)*512;
             let n = (datal as usize).min((total_read.saturating_sub(16+1)) as usize);
             for i in 0..n {
-                let b = core::ptr::read_volatile((src + i) as *const u8);
-                core::ptr::write_volatile((rgn_va + ((datap as usize) & 0x0fff_ffff) + i) as *mut u8, b);
+                let by = core::ptr::read_volatile((src + i) as *const u8);
+                core::ptr::write_volatile((rgn_va + ((datap as usize) & 0x0fff_ffff) + i) as *mut u8, by);
             }
         } else if req_type == VIRTIO_BLK_T_OUT {
             let dst = DISK_VA + (sector as usize)*512;
             let n = datal as usize;
             for i in 0..n {
-                let b = core::ptr::read_volatile((rgn_va + ((datap as usize) & 0x0fff_ffff) + i) as *const u8);
-                core::ptr::write_volatile((dst + i) as *mut u8, b);
+                let by = core::ptr::read_volatile((rgn_va + ((datap as usize) & 0x0fff_ffff) + i) as *const u8);
+                core::ptr::write_volatile((dst + i) as *mut u8, by);
             }
         }
-        // Write status = 0 (OK).
         if statusp != 0 { core::ptr::write_volatile((rgn_va + ((statusp as usize) & 0x0fff_ffff)) as *mut u8, 0); }
-        // Publish to used ring: used->idx@2, used->ring[slot] = {id:u32, len:u32} at 4+slot*8.
-        let used = VIRT_QUED;
         let used_slot = (gread(rgn_va, used+2, 2) as u16) as u64;
-        gwrite(rgn_va, used + 4 + (used_slot % VIRT_QNUM_MAX as u64)*8, 4, head as u64);
-        gwrite(rgn_va, used + 4 + (used_slot % VIRT_QNUM_MAX as u64)*8 + 4, 4, (req_type == VIRTIO_BLK_T_IN) as u64 * total_read as u64);
+        gwrite(rgn_va, used + 4 + (used_slot % qnum as u64)*8, 4, head as u64);
+        gwrite(rgn_va, used + 4 + (used_slot % qnum as u64)*8 + 4, 4, total_read as u64);
         gwrite(rgn_va, used + 2, 2, used_slot.wrapping_add(1) as u64);
         VIRT_LAST_AVAIL = VIRT_LAST_AVAIL.wrapping_add(1);
     }
@@ -888,6 +892,9 @@ pub extern "C" fn _start() -> ! {
         e::vcpu_vmwrite(slot, 0x482e, 0x4000);
         let reason = e::vcpu_run(slot);
         n += 1;
+        // Poll the virtio backing-page queue every exit: writes (queue addresses, avail idx, notify)
+        // land in the RW backing page without trapping, so service them here each iteration.
+        if unsafe { VIRT_BASE } != 0 { unsafe { virtio_process_queue(rgn_va); } }
         unsafe { if KVMCLOCK_ON && (n % 8 == 0) { update_kvmclock(rgn_va, KVMCLOCK_GPA); } }
         let _ = kc_tick; kc_tick = kc_tick.wrapping_add(1);
         if n % 2000 == 0 {
