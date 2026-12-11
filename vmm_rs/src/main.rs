@@ -819,6 +819,12 @@ pub extern "C" fn _start() -> ! {
                 wr(0x390, count as u32);
             }
         }
+        // Reload the VMX preemption timer before EVERY entry: it is a one-shot that fires once
+        // per VM-entry (it does not auto-reload from the field). If any non-52 exit resumes
+        // without reloading it, the timer stays expired and never fires again -> the guest spins
+        // forever with no VM-exits (the observed freeze). Rewriting each iteration guarantees a
+        // periodic exit regardless of which exit reason occurred.
+        e::vcpu_vmwrite(slot, 0x482e, 0x4000);
         let reason = e::vcpu_run(slot);
         n += 1;
         unsafe { if KVMCLOCK_ON && (n % 8 == 0) { update_kvmclock(rgn_va, KVMCLOCK_GPA); } }
