@@ -970,6 +970,23 @@ pub extern "C" fn _start() -> ! {
             52 => {
                 // Preemption-timer exit: rearm and sample the guest RIP to see where it is.
                 cnt_oth += 1;
+                if cnt_oth % 1500 == 0 {
+                    // Dump the tail of the exit ring so we see the last real activity
+                    // before the guest went into a pure-timer spin (dead/stuck).
+                    for kk in 0..6 {
+                        let idx = (ring_i + RING - 6 + kk) % RING;
+                        let r = ring[idx];
+                        if r[0]==0 { continue; }
+                        e::log(0xDA00u64|(((kk as u64)&0xffff)<<16));
+                        e::log(0xDA01u64|((r[0]&0xffff)<<16));
+                        e::log(0xDA02u64|((r[1]&0xffff)<<16));
+                        e::log(0xDA03u64|((r[2]&0xffff)<<16));
+                        e::log(0xDA04u64|((r[3]&0xffff)<<16)); e::log(0xDA05u64|(((r[3]>>16)&0xffff)<<16));
+                        e::log(0xDA06u64|((r[4]&0xffff)<<16)); e::log(0xDA07u64|(((r[4]>>16)&0xffff)<<16));
+                        e::log(0xDA08u64|((r[5]&0xffff)<<16)); e::log(0xDA09u64|(((r[5]>>32)&0xffff)<<16));
+                        e::log(0xDA0Au64|((r[6]&0xffff)<<16));
+                    }
+                }
                 if cnt_oth <= 20 || (cnt_oth % 3000) == 0 {
                     let rp = e::vcpu_vmread(slot, 0x681e);
                     e::log(0xC810u64 | (((cnt_oth as u64) & 0xffff) << 16));
