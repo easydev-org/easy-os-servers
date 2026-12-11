@@ -1325,10 +1325,20 @@ pub extern "C" fn _start() -> ! {
                 break;
             }
             48 => {
-                // EPT violation: the guest touched a GPA our EPT doesn't map. Log the
-                // GPA + faulting GPA-context and stop (with RAM sized to the kernel it
-                // should not happen).
+                // EPT violation. Two cases: (a) the virtio-mmio block device MMIO window
+                // (left unmapped in EPT by design -> every access traps here), serviced by the
+                // userspace device model; (b) any other unmapped GPA -> unexpected, stop.
                 let gpa = e::vcpu_vmread(slot, 0x2400);
+                let erip0 = e::vcpu_vmread(slot, 0x681e);
+                let cr3v0 = e::vcpu_vmread(slot, 0x6802);
+                let vb = unsafe { VIRT_BASE };
+                if vb != 0 && gpa >= vb && gpa < vb + 0x1000 {
+                    if unsafe { handle_mmio_mov(rgn_va, slot, cr3v0, erip0, gpa) } { continue; }
+                    // Undecodable form: advance RIP past the instruction (do NOT break -> freeze).
+                    let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 3 } else { l } };
+                    e::vcpu_vmwrite(slot, 0x681e, erip0 + ilen);
+                    continue;
+                }
                 e::log(0xDE95u64 | ((gpa & 0xffff) << 16));
                 e::log(0xDE96u64 | (((gpa >> 16) & 0xffff) << 16));
                 e::log(0xDE97u64 | (((gpa >> 32) & 0xffff) << 16));
