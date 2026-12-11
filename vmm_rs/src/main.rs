@@ -917,24 +917,22 @@ pub extern "C" fn _start() -> ! {
                 let cr3 = e::vcpu_vmread(slot, 0x6802);
                 let cr0 = e::vcpu_vmread(slot, 0x6800);
                 let rip = e::vcpu_vmread(slot, 0x681e);
-                // DIAG: precise 4-level walk for the triple-fault RIP VA.
+                // DIAG: dump the CR3 PML4[511] -> PDPT[510] -> PD[0..8] entries directly.
                 {
                     let c = cr3 & !0xfffu64;
                     let va = rip;
                     let rdw = |g: u64| -> u64 { unsafe { core::ptr::read_volatile((rgn_va + (g as usize & 0x0fff_ffff)) as *const u64) } };
+                    let dump=|tag:u64,v:u64| { e::log(tag|((v&0xffff)<<16)); e::log(tag+1|(((v>>16)&0xffff)<<16)); e::log(tag+2|(((v>>32)&0xffff)<<16)); e::log(tag+3|(((v>>48)&0xffff)<<16)); };
                     let i4=((va>>39)&0x1ff) as u64; let i3=((va>>30)&0x1ff) as u64;
-                    let i2=((va>>21)&0x1ff) as u64; let i1=((va>>12)&0x1ff) as u64;
-                    let e4=rdw(c+i4*8);
-                    let e3= if e4&1!=0 {rdw((e4&0xf_ffff_ffff_f000)+i3*8)}else{0};
-                    let e2= if e3&1!=0 {rdw((e3&0xf_ffff_ffff_f000)+i2*8)}else{0};
-                    let e1= if e2&1!=0 && e2&0x80==0 {rdw((e2&0xf_ffff_ffff_f000)+i1*8)}else{0};
-                    let dump=|tag:u64,v:u64| { e::log(tag|((v&0xffff)<<16)); e::log(tag+1|(((v>>16)&0xffff)<<16)); e::log(tag+2|(((v>>32)&0xffff)<<16)); };
-                    dump(0xD050,e4); dump(0xD054,e3); dump(0xD058,e2); dump(0xD05C,e1);
-                    e::log(0xD060u64|((i4<<16))); e::log(0xD061u64|((i3<<16))); e::log(0xD062u64|((i2<<16))); e::log(0xD063u64|((i1<<16)));
-                    e::log(0xD064u64|((c&0xffff)<<16)); e::log(0xD065u64|(((c>>16)&0xffff)<<16));
-                    // Is the expected phys (rip-KERNBASE) EPT/guest-mapped and what's there?
-                    let p3= if e3&0x80!=0 { (e3&0xf_ffff_c000_0000)|(va&0x3fff_ffff) } else {0};
-                    dump(0xD070,p3);
+                    e::log(0xD060u64|((i4<<16))); e::log(0xD061u64|((i3<<16)));
+                    let e4=rdw(c+i4*8); dump(0xD050,e4);
+                    let pdpt= if e4&1!=0 { e4 & 0xf_ffff_ffff_f000 } else { 0 };
+                    let e3= if pdpt!=0 { rdw(pdpt+i3*8) } else {0}; dump(0xD054,e3);
+                    // If PDPTE is a 1G page, show its phys; else dump the PD[0..8].
+                    let c3 = if e3&1!=0 { e3 & 0xf_ffff_ffff_f000 } else {0};
+                    e::log(0xD062u64|(((e3&0x80!=0) as u64)<<16)); // PS(1G) bit
+                    let mut i=0u64;
+                    while i<9 { dump(0xD080+i*4, rdw(c3+i*8)); i+=1; }
                 }
                 e::log(0xDE91u64 | (((n as u64) & 0xffff) << 16));
                 e::log(0xE100u64 | ((cr3 & 0xffff) << 16)); e::log(0xE101 | (((cr3>>16)&0xffff)<<16)); e::log(0xE102 | (((cr3>>32)&0xffff)<<16));
