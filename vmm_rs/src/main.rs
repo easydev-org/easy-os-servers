@@ -518,7 +518,12 @@ pub extern "C" fn _start() -> ! {
     // GPR indices (Intel order used by the get/set syscalls):
     const RAX: u64 = 0; const RCX: u64 = 1; const RDX: u64 = 2; const RBX: u64 = 3;
     let mut n = 0u32;
-    let mut gp_cnt = 0u32;
+    // Exit ring: snapshot the last 32 exits' full guest-visible state. If the guest
+    // dies without producing a subsequent exit, dumping this after the loop shows
+    // exactly where it was and what its CS/RSP/GS looked like right before dying.
+    const RING: usize = 32;
+    let mut ring: [[u64;8]; RING] = [[0;8]; RING];
+    let mut ring_i = 0usize;
     let mut spin_log = 0u64;
     let mut tsc_base = 0u64;
     let mut rtc_index = 0u8;
@@ -539,62 +544,12 @@ pub extern "C" fn _start() -> ! {
         n += 1;
         {
             let cs = e::vcpu_vmread(slot, 0x0802) & 0xffff;
-            if (cs & 3) == 3 && n > 1 {
-                let rip2 = e::vcpu_vmread(slot, 0x681e);
-                let rsp2 = e::vcpu_vmread(slot, 0x681c);
-                e::log(0xE900u64|(((n as u64)&0xffff)<<16));
-                e::log(0xE901u64|((reason&0xffff)<<16));
-                e::log(0xE902u64|((rip2&0xffff)<<16)); e::log(0xE903u64|(((rip2>>16)&0xffff)<<16));
-                e::log(0xE904u64|((rsp2&0xffff)<<16)); e::log(0xE905u64|(((rsp2>>16)&0xffff)<<16));
-            }
-        }
-        if n>=36000 && n<=52000 && n%200==0 {
-            let cr3 = e::vcpu_vmread(slot, 0x6802) & !0xfffu64;
-            let gsb = e::vcpu_vmread(slot, 0x6810);
-            let cs  = e::vcpu_vmread(slot, 0x0802);
-            // manual 4-level walk of gsb
-            let rd = |g: u64| -> u64 { unsafe { core::ptr::read_volatile((rgn_va + (g as usize & 0x0fffffff)) as *const u64) } };
-            let mut p = cr3; let mut ok=1u64;
-            let idxs=[(gsb>>39)&0x1ff,(gsb>>30)&0x1ff,(gsb>>21)&0x1ff,(gsb>>12)&0x1ff];
-            let mut lvl=0;
-            for i in 0..4 {
-                let e=rd(p+idxs[i]*8);
-                if e&1==0 { ok=0; break; }
-                if i==1 && e&0x80!=0 { p=(e&0x000f_ffff_c000_0000)|(gsb&0x3fff_ffff); lvl=1; break; }
-                if i==2 && e&0x80!=0 { p=(e&0x000f_ffff_ffe0_0000)|(gsb&0x1f_ffff); lvl=2; break; }
-                p=e&0x000f_ffff_ffff_f000;
-            }
-            let gpa = if ok==1 { if lvl==0 { p+(gsb&0xfff) } else { p } } else { u64::MAX };
-            e::log(0xB100u64|(((n as u64)&0xffff)<<16));
-            e::log(0xB101u64|((cs&0xffff)<<16));
-            e::log(0xB102u64|((gsb&0xffff)<<16)); e::log(0xB103u64|(((gsb>>16)&0xffff)<<16));
-            e::log(0xB104u64|(((gsb>>32)&0xffff)<<16)); e::log(0xB105u64|(((gsb>>48)&0xffff)<<16));
-            e::log(0xB106u64|((gpa&0xffff)<<16)); e::log(0xB107u64|(((gpa>>16)&0xffff)<<16));
-            e::log(0xB108u64|(((gpa>>32)&0xffff)<<16));
-            if gpa!=u64::MAX && gpa<0x1000_0000 {
-                let cur=rd(gpa); let tos=rd(gpa+8);
-                e::log(0xB109u64|((cur&0xffff)<<16)); e::log(0xB10Au64|(((cur>>16)&0xffff)<<16));
-                e::log(0xB10Bu64|(((cur>>32)&0xffff)<<16)); e::log(0xB10Cu64|(((cur>>48)&0xffff)<<16));
-                e::log(0xB10Du64|((tos&0xffff)<<16)); e::log(0xB10Eu64|(((tos>>16)&0xffff)<<16));
-                e::log(0xB10Fu64|(((tos>>32)&0xffff)<<16)); e::log(0xB110u64|(((tos>>48)&0xffff)<<16));
-            }
-        }
-        if n>=38000 && n<=42000 && n%50==0 {
-            unsafe {
-                if MSR_LIST_VA!=0 {
-                    let s4 = core::ptr::read_unaligned((MSR_LIST_VA+64+8) as *const u64);
-                    let s5 = core::ptr::read_unaligned((MSR_LIST_VA+80+8) as *const u64);
-                    let cs = e::vcpu_vmread(slot, 0x0802) & 0xffff;
-                    let gsv = e::vcpu_vmread(slot, 0x6810);
-                    e::log(0xC600u64|(((n as u64)&0xffff)<<16));
-                    e::log(0xC601u64|((cs&0xffff)<<16));
-                    e::log(0xC602u64|((s4&0xffff)<<16)); e::log(0xC603u64|(((s4>>16)&0xffff)<<16));
-                    e::log(0xC604u64|(((s4>>32)&0xffff)<<16)); e::log(0xC605u64|(((s4>>48)&0xffff)<<16));
-                    e::log(0xC606u64|((s5&0xffff)<<16)); e::log(0xC607u64|(((s5>>16)&0xffff)<<16));
-                    e::log(0xC608u64|(((s5>>32)&0xffff)<<16)); e::log(0xC609u64|(((s5>>48)&0xffff)<<16));
-                    e::log(0xC60Au64|((gsv&0xffff)<<16)); e::log(0xC60Bu64|(((gsv>>16)&0xffff)<<16));
-                }
-            }
+            let rip2 = e::vcpu_vmread(slot, 0x681e);
+            let rsp2 = e::vcpu_vmread(slot, 0x681c);
+            let gsv = e::vcpu_vmread(slot, 0x6810);
+            ring[ring_i] = [n as u64, reason & 0xffff, cs, rip2, rsp2, gsv,
+                            e::vcpu_exitinfo(slot,0) & 0xffff_ffff, 0];
+            ring_i = (ring_i + 1) % RING;
         }
         if n <= 40 { e::log(0xC700u64 | (((n as u64) & 0xffff) << 16)); e::log(0xC701u64 | ((reason & 0xffff) << 16)); }
         if (n <= 6 || (n>=3000 && n<=3010)) { let rp = e::vcpu_vmread(slot,0x681e); e::log(0xC800u64|(((n as u64)&0xffff)<<16)); e::log(0xC801u64|((reason&0xffff)<<16)); e::log(0xC802u64|((rp&0xffff)<<16)); e::log(0xC803u64|(((rp>>16)&0xffff)<<16)); }
@@ -1040,6 +995,21 @@ pub extern "C" fn _start() -> ! {
             }
             _ => { e::log(0xDE98u64 | (((reason & 0xffff) as u64) << 16)); break; }
         }
+    }
+    // Dump the exit ring via log tags (RD=tag<<16|value scheme). Each snapshot is
+    // 6 words; tags 0xDA01.. for ns index, then fields. Use 0xDA00=index marker.
+    for k in 0..RING {
+        let idx = (ring_i + k) % RING;
+        let r = ring[idx];
+        if r[0] == 0 { continue; }
+        e::log(0xDA00u64 | (((k as u64) & 0xffff) << 16));       // slot order
+        e::log(0xDA01u64 | ((r[0] & 0xffff) << 16));             // n low
+        e::log(0xDA02u64 | ((r[1] & 0xffff) << 16));             // reason
+        e::log(0xDA03u64 | ((r[2] & 0xffff) << 16));             // cs
+        e::log(0xDA04u64 | ((r[3] & 0xffff) << 16)); e::log(0xDA05u64 | (((r[3]>>16)&0xffff)<<16)); // rip
+        e::log(0xDA06u64 | ((r[4] & 0xffff) << 16)); e::log(0xDA07u64 | (((r[4]>>16)&0xffff)<<16)); // rsp
+        e::log(0xDA08u64 | ((r[5] & 0xffff) << 16)); e::log(0xDA09u64 | (((r[5]>>32)&0xffff)<<16)); // gs
+        e::log(0xDA0Au64 | ((r[6] & 0xffff) << 16));             // qual
     }
     let _ = hlt;
     e::exit(0);
