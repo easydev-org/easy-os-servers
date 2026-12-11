@@ -738,7 +738,7 @@ pub extern "C" fn _start() -> ! {
                     // Force a single logical processor: EBX[23:16] = logical cpu count, EBX[31:24]
                     // = initial APIC id. We expose ONE vCPU; if EBX claims more, FreeBSD/NetBSD try
                     // SMP bring-up (AP trampoline + SIPI) that triple-faults with no LAPIC model.
-                    b = (b & 0x0000_ffff) | (1u32 << 16); // logical processors = 1
+                    if unsafe { PVH_MODE } { b = (b & 0x0000_ffff) | (1u32 << 16); } // 1 logical CPU (PVH only)
                 }
                 if leaf == 1 { e::log(0xDB50u64|(((d as u64)&0xffff)<<16)); }
                 // Clear INVPCID (CPUID.7:0 EBX bit10): nested VMX here does not permit the
@@ -756,8 +756,8 @@ pub extern "C" fn _start() -> ! {
                 // the guest the AUTHORITATIVE ~2.9 GHz TSC frequency so it does not have to
                 // calibrate against an emulated timer (FreeBSD measured "TSC-low 110 MHz" and
                 // then panicked "No usable event timer found"). Nominal crystal 29 MHz x100 = 2.9G.
-                if leaf == 0x15 { e::log(0xDBC0u64); a = 1; b = 100; c = 29_000_000; d = 0; } // 29MHz * 100/1 = 2.9GHz
-                if leaf == 0x16 { e::log(0xDBC1u64); a = 2900; b = 2900; c = 100; d = 0; }      // base/max 2900 MHz
+                if leaf == 0x15 && unsafe { PVH_MODE } { e::log(0xDBC0u64); a = 1; b = 100; c = 29_000_000; d = 0; } // 29MHz * 100/1 = 2.9GHz
+                if leaf == 0x16 && unsafe { PVH_MODE } { e::log(0xDBC1u64); a = 2900; b = 2900; c = 100; d = 0; }      // base/max 2900 MHz
                 // Leaf 0x80000001 EDX bit27 = RDTSCP. Nested VMX here does not permit the
                 // RDTSCP instruction; the delay_tsc alternative patches rdtsc->rdtscp when
                 // the feature is advertised -> #UD. Mask it so plain rdtsc is used.
