@@ -943,7 +943,10 @@ pub extern "C" fn _start() -> ! {
                     // not program the LAPIC timer (LVT stays 0). Deliver IRQ0 (vector 0x20)
                     // periodically so schedule_timeout / hung_task and the jiffies clock
                     // advance. type 0 (external IRQ), valid bit 31, vector 0x20.
-                    if (cnt_oth % 8) == 0 {
+                    // Only inject once the guest has finished early IDT/PIC setup and is
+                    // into its initcall phase (a high preempt-exit count); injecting during
+                    // the decompressor/early-boot corrupts it. Start after ~30k exits.
+                    if n > 30000 && (cnt_oth % 8) == 0 {
                         e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | 0x20);
                     }
                 }
