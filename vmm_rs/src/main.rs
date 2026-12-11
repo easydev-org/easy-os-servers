@@ -852,9 +852,9 @@ pub extern "C" fn _start() -> ! {
                 if access == 0 {
                     let val = e::vcpu_getgpr(slot, reg);
                     match cr {
-                        0 => e::vcpu_vmwrite(slot, 0x6800, val | 0x10), // CR0 (+ET)
-                        3 => e::vcpu_vmwrite(slot, 0x6802, val),        // CR3
-                        4 => e::vcpu_vmwrite(slot, 0x6804, val | (1u64 << 13)), // CR4 (+VMXE)
+                        0 => { e::vcpu_vmwrite(slot, 0x6800, val | 0x10); } // CR0 (+ET)
+                        3 => { e::vcpu_vmwrite(slot, 0x6802, val); }        // CR3
+                        4 => { e::vcpu_vmwrite(slot, 0x6804, val | (1u64 << 13)); } // CR4 (+VMXE)
                         _ => {}
                     }
                 }
