@@ -227,7 +227,10 @@ unsafe fn handle_mmio_mov(rgn_va: usize, slot: usize, cr3: u64, rip: u64, gpa: u
         let v = virtio_mmio_access(rgn_va, off, false, size, 0);
         if size == 1 { let old = e::vcpu_getgpr(slot, reg_field as u64) & !0xffu64; e::vcpu_setgpr(slot, reg_field as u64, old | (v & 0xff)); }
         else if size==8 { e::vcpu_setgpr(slot, reg_field as u64, v); }
-        else { e::vcpu_setgpr(slot, reg_field as u64, v & 0xffff_ffff); }
+        else {
+            e::vcpu_setgpr(slot, 0, v & 0xffff_ffff); // ioread32 -> EAX
+            if reg_field != 0 { e::vcpu_setgpr(slot, reg_field as u64, v & 0xffff_ffff); }
+        }
         let ilen = modrm_len(b1) + pfx;
         e::vcpu_vmwrite(slot, 0x681e, rip + ilen as u64);
     }
