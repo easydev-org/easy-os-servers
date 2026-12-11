@@ -377,8 +377,19 @@ pub extern "C" fn _start() -> ! {
             // virtio_blk_probe's capacity read succeeds (else probe fails -2/ENOENT).
             const L_SCRATCH_V: usize = 0x0FE07000;
             unsafe {
-                core::ptr::write_volatile((rgn_va + L_SCRATCH_V + 0x100) as *mut u32, (sec & 0xffff_ffff) as u32);
-                core::ptr::write_volatile((rgn_va + L_SCRATCH_V + 0x104) as *mut u32, ((sec >> 32) & 0xffff_ffff) as u32);
+                let c = rgn_va + L_SCRATCH_V + 0x100;
+                // virtio_blk_config: capacity(u64)@0, size_max(u32)@8, seg_max(u32)@12,
+                // geometry@16(4 u8+pad), blk_size(u32)@20, ... Fill a full, sane config so probe
+                // (which validates several fields) succeeds.
+                core::ptr::write_volatile(c as *mut u32, (sec & 0xffff_ffff) as u32);
+                core::ptr::write_volatile((c+4) as *mut u32, ((sec >> 32) & 0xffff_ffff) as u32);
+                core::ptr::write_volatile((c+8) as *mut u32, 0);        // size_max (0 = no max)
+                core::ptr::write_volatile((c+12) as *mut u32, 128);     // seg_max
+                core::ptr::write_volatile((c+20) as *mut u32, 512);     // blk_size
+                core::ptr::write_volatile((c+24) as *mut u32, 1);       // physical_block_exp =0? keep 0
+                core::ptr::write_volatile((c+28) as *mut u32, 1);       // alignment_offset
+                core::ptr::write_volatile((c+32) as *mut u32, 0);       // min_io_size
+                core::ptr::write_volatile((c+36) as *mut u32, 1);       // opt_io_size
             }
             e::log(0xDEA3u64 | (((DISK_VA as u64) & 0xffff) << 16));
                 e::log(0xDEA6u64 | ((((DISK_VA as u64)>>16) & 0xffff) << 16));
