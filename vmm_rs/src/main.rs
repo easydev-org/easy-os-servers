@@ -1484,7 +1484,23 @@ pub extern "C" fn _start() -> ! {
                 e::log(0xFA0Cu64 | ((idtb & 0xffff) << 16)); e::log(0xFA0Du64 | (((idtb>>16)&0xffff)<<16)); e::log(0xFA0Eu64 | (((idtb>>32)&0xffff)<<16));
                 e::log(0xFA0Fu64 | ((idtl & 0xffff) << 16));
                 e::log(0xE017u64 | (((ridx as u64) & 0xffff) << 16));
-                break;
+                // FAITHFUL VMM BEHAVIOR: re-inject the trapped exception into the guest's own
+                // IDT (what real KVM does). VM-exit interruption info (0x4404) already carries
+                // the correct vector/type/deliver-error-code bits; copy it to VM-entry
+                // interruption info (0x4016) with the valid bit set, and the error code to
+                // 0x4018 when the exception pushes one. Do NOT advance RIP. If the guest has a
+                // valid IDT (FreeBSD installs idt0 early) its handler runs and prints/panics;
+                // if not, the hardware escalates to a triple fault as before.
+                if unsafe { PVH_MODE } && pf_cnt < 64 {
+                    let deliver_err = (info & (1u64 << 11)) != 0;
+                    // Keep vector[7:0] + type[10:8] + deliver-error-code[11], set valid[31].
+                    let ei = (info & 0xfff) | (1u64 << 31);
+                    e::vcpu_vmwrite(slot, 0x4016, ei);
+                    if deliver_err { e::vcpu_vmwrite(slot, 0x4018, errc & 0xffff_ffff); }
+                    pf_cnt = pf_cnt.wrapping_add(1);
+                } else {
+                    break;
+                }
             }
             48 => {
                 // EPT violation. Two cases: (a) the virtio-mmio block device MMIO window
