@@ -860,7 +860,7 @@ pub extern "C" fn _start() -> ! {
             ring_i = (ring_i + 1) % RING;
         }
         if n <= 40 { e::log(0xC700u64 | (((n as u64) & 0xffff) << 16)); e::log(0xC701u64 | ((reason & 0xffff) << 16)); }
-        if n >= 1180 && n <= 1260 {
+        if n >= 420 && n <= 500 {
             let rp0 = e::vcpu_vmread(slot, 0x681e);
             let cr0l = e::vcpu_vmread(slot, 0x6800);
             e::log(0xCC00u64 | (((n as u64)&0xffff)<<16));
