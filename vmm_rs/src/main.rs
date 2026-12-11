@@ -206,7 +206,7 @@ pub extern "C" fn _start() -> ! {
             // userspace device model services (decode the MOV, update the real register file),
             // exactly like bhyve's vlapic. Reads stay mapped so the guest reads the live regs.
             // (Writes are replayed by us; reads hit the backing page we keep updated.)
-            let lapic_pte = (rgn_pa + L_SCRATCH as u64) | EPT_R | EPT_W | EPT_X; // LAPIC backing page (RW)
+            let lapic_pte = (rgn_pa + L_SCRATCH as u64) | 0u64; // DIAG: APIC MMIO fully trapped (reads+writes)
             for k in 0..512usize {
                 wr(rgn_va + L_PT + k*8, lapic_pte);
             }
