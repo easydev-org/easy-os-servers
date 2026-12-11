@@ -415,7 +415,7 @@ pub extern "C" fn _start() -> ! {
     if pvh32 {
         let si = unsafe { core::ptr::read_volatile((rgn_va + 0x1010usize) as *const u64) };
         // CR0 = PE|NE (no PG). CR4 = VMXE only (no PAE). EFER = 0 (no LME/LMA).
-        ok &= e::vcpu_vmwrite(slot, GUEST_CR0, 0x21);
+        ok &= e::vcpu_vmwrite(slot, GUEST_CR0, 0x31); // PE|ET|NE (match easyemu PVH: PE|ET; NE for VMX)
         ok &= e::vcpu_vmwrite(slot, GUEST_CR4, 1u64 << 13);
         ok &= e::vcpu_vmwrite(slot, 0x2806, 0); // EFER = 0
         // 32-bit code segment: L=0, D/B=1, G=1, present, type 0xB. AR = 0xC09B.
