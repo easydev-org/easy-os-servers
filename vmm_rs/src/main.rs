@@ -97,6 +97,8 @@ unsafe fn gva_to_gpa(rgn_va: usize, cr3: u64, va: u64) -> u64 {
 }
 
 static mut MSR_LIST_VA: u64 = 0;
+static mut KVMCLOCK_GPA: u64 = 0;
+static mut KVMCLOCK_ON: bool = false;
 static mut TSC_DEADLINE: u64 = 0;
 static mut MSR_LIST_PA: u64 = 0;
 fn must_be_set(v: u64) -> u32 { v as u32 }
@@ -486,9 +488,35 @@ pub extern "C" fn _start() -> ! {
     let mut ridx = 0usize;
     let mut rdi_done = 0u64;
     let mut hlt = false;
+    // pvclock: fill the guest's KVM pvclock_vcpu_time_info struct so its clocksource advances
+    // without a periodic tick. Fields (little-endian, 32 bytes):
+    //   u32 version; u32 pad0; u64 tsc_timestamp; u64 system_time; u32 tsc_to_system_mul;
+    //   s8 tsc_shift; u8 flags; u8 pad[2];
+    unsafe fn update_kvmclock(rgn_va: usize, gpa: u64) {
+        if gpa == 0 || gpa >= 0x0fff_0000 { return; }
+        // Current host TSC.
+        let tsc: u64; core::arch::asm!("rdtsc", out("eax") _, out("edx") _, options(nostack));
+        let tsc = { let lo: u32; let hi: u32; core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); ((hi as u64)<<32)|lo as u64 };
+        // system_time = tsc (at 2.9GHz ~ ns via mul=1e9/2.9e9 scaled <<32). Use tsc_to_system_mul.
+        // mul = (1e9 << 32) / tsc_hz, tsc_hz=2900e6.
+        let mul: u32 = (((1_000_000_000u128) << 32) / 2_900_000_000u128) as u32;
+        let base = rgn_va + gpa as usize;
+        let w32 = |o: usize, v: u32| core::ptr::write_volatile((base+o) as *mut u32, v);
+        let w64 = |o: usize, v: u64| core::ptr::write_volatile((base+o) as *mut u64, v);
+        w32(0, 0xffff_ffff);        // version: odd = update in progress
+        w64(8, tsc);                // tsc_timestamp
+        w64(16, tsc);               // system_time (raw ticks; mul converts)
+        w32(24, mul);               // tsc_to_system_mul
+        core::ptr::write_volatile((base+28) as *mut u8, 0u8); // tsc_shift = 0
+        core::ptr::write_volatile((base+29) as *mut u8, 0u8); // flags
+        w32(0, 1);                  // version: even = stable (0 was never used, 1 is odd-> use 0)
+    }
+    let mut kc_tick = 0u32;
     for _ in 0..300000 {
         let reason = e::vcpu_run(slot);
         n += 1;
+        unsafe { if KVMCLOCK_ON && (n % 8 == 0) { update_kvmclock(rgn_va, KVMCLOCK_GPA); } }
+        let _ = kc_tick; kc_tick = kc_tick.wrapping_add(1);
         if n % 40 == 0 {
             for kk in 0..8 {
                 let idx = (ring_i + RING - 4 + kk) % RING;
@@ -582,7 +610,7 @@ pub extern "C" fn _start() -> ! {
                 // Hide the KVM hypervisor: clear CPUID.1:ECX bit31 (hypervisor present) so
                 // Linux does not try kvmclock (which needs host MSRs our guest can't read).
                 if leaf == 1 {
-                    c &= !(1u32 << 31); // hypervisor present
+                    c |= 1u32 << 31; // hypervisor present: SET so the guest probes KVM leaf 0x4000_0000 (kvmclock)
                     c &= !(1u32 << 21); // x2APIC
                     c &= !(1u32 << 17); // PCID: nested VMX + PCID CR3/TLB semantics are
                                         // fragile; force non-PCID CR3 so context switches
@@ -613,6 +641,18 @@ pub extern "C" fn _start() -> ! {
                 // -> #UD in flush_tlb_kernel_range. Mask it (and bit4 RDPRU) so Linux
                 // uses the legacy INVLPG path.
                 if leaf == 0x80000008 { c &= !(1u32 << 3); c &= !(1u32 << 4); }
+                // KVM paravirt: advertise the KVM signature + kvmclock. easyemu/CH do this so the
+                // guest reads wall time from a shared pvclock struct (MSR) instead of depending on a
+                // periodic timer tick — the exact wall that freezes jiffies at hung_task here.
+                if leaf == 0x4000_0000 {
+                    // EBX:ECX:EDX = "KVMKVMKVM\0"
+                    b = 0x4b4d_564b; c = 0x564b_4d56; d = 0x0000_004d;
+                }
+                if leaf == 0x4000_0001 {
+                    // EAX feature bits: CLOCKSOURCE(0) + CLOCKSOURCE2(3) + CLOCKSOURCE_STABLE(24)
+                    a = (1 << 0) | (1 << 3) | (1 << 24);
+                    b = 0; c = 0; d = 0;
+                }
                 e::vcpu_setgpr(slot, RAX, a as u64);
                 e::vcpu_setgpr(slot, RBX, b as u64);
                 e::vcpu_setgpr(slot, RCX, c as u64);
@@ -639,6 +679,13 @@ pub extern "C" fn _start() -> ! {
                 let msrw = e::vcpu_getgpr(slot, RCX) as u32;
 
                 if msrw==0xc0000081||msrw==0xc0000082||msrw==0xc0000084 { e::log(0xCB91u64 | (((n as u64)&0xffff) << 16)); e::log(0xCB92u64 | (((msrw as u64)&0xffff) << 16)); }
+                if msrw == 0x4b56_4d01 {
+                    // MSR_KVM_SYSTEM_TIME_NEW: EAX:EDX = GPA | enable(bit0). Record it; we fill the
+                    // pvclock struct on each exit.
+                    let gpa = (e::vcpu_getgpr(slot, RAX) & 0xffff_ffff)
+                            | ((e::vcpu_getgpr(slot, RDX) & 0xffff_ffff) << 32);
+                    unsafe { KVMCLOCK_GPA = gpa & !0x1; KVMCLOCK_ON = (gpa & 0x1) != 0; }
+                }
                 if msrw == 0x6e0 {
                     tsd_wr += 1;
                     let dl = (e::vcpu_getgpr(slot, RAX) & 0xffff_ffff) | ((e::vcpu_getgpr(slot, RDX) & 0xffff_ffff) << 32);
