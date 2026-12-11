@@ -871,10 +871,14 @@ pub extern "C" fn _start() -> ! {
                 // armed; else the PIT/IRQ0) so the guest wakes, runs its tick handler, and either
                 // does work or HLTs again. This is what lets an idle guest make progress.
                 {
-                    let lvt = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x320) as *const u32) };
-                    let vec = (lvt & 0xff) as u64;
-                    let wake = if vec >= 0x20 && vec < 0xff { vec } else { 0x20 };
-                    e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | wake);
+                    // Only inject if IF=1 (else the VM-entry interrupt is rejected -> reason 33).
+                    let if_on = (e::vcpu_vmread(slot, 0x6820) & (1<<9)) != 0;
+                    if if_on {
+                        let lvt = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x320) as *const u32) };
+                        let vec = (lvt & 0xff) as u64;
+                        let wake = if vec >= 0x20 && vec < 0xff { vec } else { 0x20 };
+                        e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | wake);
+                    }
                 }
                 hlt = true; // record that we hit idle, but keep running
                 // do NOT break: continue the loop so the injected interrupt is delivered
