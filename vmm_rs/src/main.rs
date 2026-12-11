@@ -109,7 +109,7 @@ static mut MSR_LIST_PA: u64 = 0;
 static mut VIRT_BASE: u64 = 0;         // MMIO GPA base (e.g. 0x0A000000)
 static mut DISK_VA: usize = 0;         // host VA of the disk backing region
 static mut DISK_SECTORS: u64 = 0;      // capacity in 512-byte sectors
-static mut VIRT_DEVFEAT: u64 = 0xFFFF_FFFF_0000_0000u64 | (1u64<<0);  // all high features + NOTIFY_ON_EMPTY (test)
+static mut VIRT_DEVFEAT: u64 = (1u64<<32);  // VERSION_1
 static mut VIRT_STATUS: u32 = 0;
 static mut VIRT_FSEL: u32 = 0;
 static mut cnt48v: u32 = 0; // device features select (0=low,1=high)
@@ -238,6 +238,7 @@ unsafe fn handle_mmio_mov(rgn_va: usize, slot: usize, cr3: u64, rip: u64, gpa: u
         else {
             e::vcpu_setgpr(slot, 0, v & 0xffff_ffff); // ioread32 -> EAX
             if reg_field != 0 { e::vcpu_setgpr(slot, reg_field as u64, v & 0xffff_ffff); }
+            if off == 0x010 && cnt48v <= 30 { e::log(0xDEE5u64|((e::vcpu_getgpr(slot,0)&0xffff)<<16)); }
         }
         let ilen = modrm_len(b1) + pfx;
         e::vcpu_vmwrite(slot, 0x681e, rip + ilen as u64);
