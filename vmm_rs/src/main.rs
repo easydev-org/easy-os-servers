@@ -1513,21 +1513,17 @@ pub extern "C" fn _start() -> ! {
                         core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack));
                         ((hi as u64) << 32) | lo as u64 };
                     let lvt = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x320) as *const u32) };
-                    let lvt_masked = (lvt & (1<<16)) != 0;
                     let vec = (lvt & 0xff) as u64;
-                    // Only inject a REAL guest timer vector. Never fabricate 0x20: with ACPI the
-                    // guest may route its tick through the IOAPIC and have NO handler for 0x20,
-                    // producing the "No irq handler for 0.32" storm that freezes the guest.
-                    let have_timer = !lvt_masked && vec >= 0x20 && vec < 0xe0;
+                    let wake = if vec >= 0x20 && vec < 0xff { vec } else { 0x20 };
                     let guest_if = (e::vcpu_vmread(slot, 0x6820) & (1<<9)) != 0;
                     let dl = unsafe { TSC_DEADLINE };
                     if !guest_if { /* IF=0: do not inject (would be a rejected VM-entry) */ }
                     else {
                     if dl != 0 && now.wrapping_sub(dl) < (1u64 << 63) {
-                        if have_timer { e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | vec); }
+                        e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | wake);
                         unsafe { TSC_DEADLINE = 0; }
-                    } else if have_timer && (n % 128) == 0 && e::vcpu_vmread(slot, 0x6818) != 0 {
-                        e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | vec);
+                    } else if n > 2000 && (n % 128) == 0 && e::vcpu_vmread(slot, 0x6818) != 0 {
+                        e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | wake);
                     }
                     }
                 }
