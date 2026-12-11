@@ -447,6 +447,11 @@ pub extern "C" fn _start() -> ! {
     e::log(0xDE01); // VM-entry point reached (guest about to run)
     // Linux boot protocol: ESI must point at boot_params (zero page) at entry.
     e::vcpu_setesi(slot, 0x90000); // rsi = boot_params (Linux boot protocol)
+    // Trap COM1 data port so guest serial writes (kernel + userspace banner) are
+    // emitted directly by us. KVM's default forward only covers the boot console;
+    // userspace tty writes can sit in a tty flip-buffer waiting on a timer that we
+    // don't deliver, so the banner would never appear otherwise.
+    e::vcpu_trapio(slot, 0x3f8, true);
     // Trap RTC/CMOS ports so we can emulate a stable time (no real RTC in the guest).
     e::vcpu_trapio(slot, 0x70, true);
     e::vcpu_trapio(slot, 0x71, true);
@@ -858,6 +863,12 @@ pub extern "C" fn _start() -> ! {
                 let port = ((q >> 16) & 0xffff) as u16;
                 let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 1 } else { l } };
                 let rax = e::vcpu_getgpr(slot, 0);
+                // COM1 data port (0x3f8): emit the byte directly to easyos's serial.
+                // This makes guest kernel + userspace banner output visible without
+                // depending on the guest tty flip-buffer (which needs a timer tick).
+                if port == 0x3f8 && !is_in {
+                    e::console_put((rax & 0xff) as u8);
+                }
                 // COM1 (0x3f8-0x3ff) serial passthrough: the guest kernel and its
                 // userspace write the serial console via `out` to 0x3f8. Without this
                 // the bytes were silently discarded and no guest output ever appeared.
