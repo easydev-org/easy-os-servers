@@ -1118,15 +1118,19 @@ pub extern "C" fn _start() -> ! {
                     let now = unsafe { let lo: u32; let hi: u32;
                         core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack));
                         ((hi as u64) << 32) | lo as u64 };
+                    let lvt = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x320) as *const u32) };
+                    let vec = (lvt & 0xff) as u64;
+                    let wake = if vec >= 0x20 && vec < 0xff { vec } else { 0x20 };
                     let dl = unsafe { TSC_DEADLINE };
                     if dl != 0 && now.wrapping_sub(dl) < (1u64 << 63) {
-                        // now >= dl (no wrap in the near future)
-                        let lvt = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x320) as *const u32) };
-                        let vec = (lvt & 0xff) as u64;
-                        if vec >= 0x20 && vec < 0xff {
-                            e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | vec);
-                        }
-                        unsafe { TSC_DEADLINE = 0; } // one-shot: guest re-arms on handler entry
+                        // Real TSC-deadline expired: deliver the LVT vector.
+                        e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | wake);
+                        unsafe { TSC_DEADLINE = 0; }
+                    } else if (n % 512) == 0 {
+                        // Deadlock-breaker: a guest stuck in a rdtsc busy-wait (delay_tsc) never
+                        // re-arms its timer, so a pure one-shot model starves it. Deliver a periodic
+                        // tick so its scheduler/timekeeping advances and it leaves the spin.
+                        e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | wake);
                     }
                 }
                 if cnt_oth % 5000 == 0 {
