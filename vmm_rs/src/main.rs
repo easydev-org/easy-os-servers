@@ -304,7 +304,7 @@ pub extern "C" fn _start() -> ! {
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
     // Preemption timer: Linux needs it (idle driver ticks); PVH must NOT use it during the
     // 32->64-bit transition (it livelocks the stub: every exit is the timer at the same RIP).
-    let pin = if pvh_early { ctl(0, pin_msr) } else { ctl(1 << 6, pin_msr) };
+    let pin = ctl(1 << 6, pin_msr); // preempt timer ON for all (PVH uses it to drive LAPIC/timer updates)
     let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
     let ent = ctl((1 << 9) | (1 << 15), entry_msr); // IA-32e
 
@@ -500,6 +500,7 @@ pub extern "C" fn _start() -> ! {
     e::vcpu_trapio(slot, 0x41, true);
     e::vcpu_trapio(slot, 0x42, true);
     e::vcpu_trapio(slot, 0x43, true);
+    if unsafe { PVH_MODE } { e::vcpu_trapio(slot, 0x61, true); }
     // NOTE: FS/GS/KERNEL_GS base MSRs stay INTERCEPTED. We keep the guest's values
     // in the Vcpu and the kernel loads/saves the physical KERNEL_GS_BASE around
     // vmx_enter so the guest's `swapgs` works without clobbering easyos's GS.
@@ -520,6 +521,9 @@ pub extern "C" fn _start() -> ! {
     let mut tsc_base = 0u64;
     let mut rtc_index = 0u8;
     let mut pit_divisor: u32 = 0x10000;
+    let mut pit_read_lo: u8 = 0;
+    let mut pit_tsc_at_prog: u64 = 0;
+    let mut pit_div_first: bool = true;
     let mut pit_latch: u8 = 0; // 0=none, else channel mode for readback
     let mut pit_prog = false; // guest has programmed PIT channel 0 (IRQ0 timer)
     let mut io_log = 0u32;
@@ -561,7 +565,30 @@ pub extern "C" fn _start() -> ! {
         w32(0, 0);                   // version = 0 (even, stable)
     }
     let mut kc_tick = 0u32;
+    // PVH LAPIC timer model: decrement current-count (0x390) from init-count (0x380) at a fixed
+    // real rate so FreeBSD's DELAY()/TSC calibration sees a consistent time base.
+    let lapic_off: usize = 0x0FE03000;
+    let mut lapic_init_seen: u32 = 0;
+    let mut lapic_base_tsc: u64 = 0;
+    let lapic_bus_hz: u64 = 100_000_000;
+    let host_tsc_hz: u64 = 2_900_000_000;
+    let read_tsc = || -> u64 { let lo:u32; let hi:u32; unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); } ((hi as u64)<<32)|lo as u64 };
     for _ in 0..300000 {
+        if unsafe { PVH_MODE } {
+            let rd = |off: usize| -> u32 { unsafe { core::ptr::read_volatile((rgn_va + lapic_off + off) as *const u32) } };
+            let wr = |off: usize, v: u32| { unsafe { core::ptr::write_volatile((rgn_va + lapic_off + off) as *mut u32, v) } };
+            let init = rd(0x380);
+            let lvt = rd(0x320);
+            let periodic = (lvt & (1 << 17)) != 0;
+            if init != lapic_init_seen { lapic_init_seen = init; lapic_base_tsc = read_tsc(); }
+            if init != 0 {
+                let now = read_tsc();
+                let elapsed = (now.wrapping_sub(lapic_base_tsc) as u128 * lapic_bus_hz as u128 / host_tsc_hz as u128) as u64;
+                let initv = init as u64;
+                let count = if elapsed >= initv { if periodic { initv - (elapsed % initv) } else { 0 } } else { initv - elapsed };
+                wr(0x390, count as u32);
+            }
+        }
         let reason = e::vcpu_run(slot);
         n += 1;
         unsafe { if KVMCLOCK_ON && (n % 8 == 0) { update_kvmclock(rgn_va, KVMCLOCK_GPA); } }
@@ -703,6 +730,7 @@ pub extern "C" fn _start() -> ! {
                     c &= !(1u32 << 27);
                     c &= !(1u32 << 28);
                 }
+                if leaf == 1 && unsafe { PVH_MODE } { b = (b & 0x0000_ffff) | (1u32 << 16); }
                 if leaf == 1 { e::log(0xDB50u64|(((d as u64)&0xffff)<<16)); }
                 // Clear INVPCID (CPUID.7:0 EBX bit10): nested VMX here does not permit the
                 // INVPCID instruction -> #UD in native_flush_tlb_global. Linux then uses
@@ -715,6 +743,8 @@ pub extern "C" fn _start() -> ! {
                 // detect_extended_topology() terminates instead of looping on our values.
                 if leaf == 0xb || leaf == 0x1f || leaf == 0x21 { a=0; b=0; c=0; d=0; }
                 if leaf == 0xd { a=0; b=0; c=0; d=0; } // no XSAVE state enumeration
+                if leaf == 0x15 && unsafe { PVH_MODE } { a = 1; b = 100; c = 29_000_000; d = 0; }
+                if leaf == 0x16 && unsafe { PVH_MODE } { a = 2900; b = 2900; c = 100; d = 0; }
                 // Leaf 0x80000001 EDX bit27 = RDTSCP. Nested VMX here does not permit the
                 // RDTSCP instruction; the delay_tsc alternative patches rdtsc->rdtscp when
                 // the feature is advertised -> #UD. Mask it so plain rdtsc is used.
@@ -1080,13 +1110,40 @@ pub extern "C" fn _start() -> ! {
                     pit_latch = ((rax >> 6) & 0x3) as u8; // 0 = channel 0 latch cmd
                     if ((rax >> 6) & 0x3) == 0 { pit_prog = true; }
                 } else if port == 0x40 && !is_in {
-                    // channel 0 divisor low/high byte (keep last 16 bits written)
-                    pit_divisor = ((pit_divisor >> 8) | (((rax & 0xff) as u32) << 8)) & 0xffff;
-                    if pit_divisor == 0 { pit_divisor = 0x10000; }
+                    if unsafe { PVH_MODE } {
+                        let now = { let lo:u32; let hi:u32; unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); } ((hi as u64)<<32)|lo as u64 };
+                        if pit_div_first { pit_read_lo = (rax & 0xff) as u8; pit_div_first = false; }
+                        else { pit_divisor = (((rax & 0xff) as u32) << 8) | (pit_read_lo as u32); if pit_divisor == 0 { pit_divisor = 0x10000; } pit_div_first = true; pit_tsc_at_prog = now; }
+                    } else {
+                        pit_divisor = ((pit_divisor >> 8) | (((rax & 0xff) as u32) << 8)) & 0xffff;
+                        if pit_divisor == 0 { pit_divisor = 0x10000; }
+                    }
                 } else if port == 0x40 && is_in {
-                    // return a mid-range countdown so the guest sees the timer running
-                    let c = ((pit_divisor as u64) >> 1) & 0xff;
+                    // Linux: static mid-range. PVH: TSC-derived countdown for DELAY/calibration.
+                    let c: u64 = if unsafe { PVH_MODE } {
+                        let now = { let lo:u32; let hi:u32; unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); } ((hi as u64)<<32)|lo as u64 };
+                        let el = (now.wrapping_sub(pit_tsc_at_prog) as u128 * 1_193_182u128 / 2_900_000_000u128) as u64;
+                        let cnt = if pit_divisor == 0 { 0 } else { (pit_divisor as u64).wrapping_sub(el % (pit_divisor as u64 + 1)) };
+                        cnt & 0xff
+                    } else { ((pit_divisor as u64) >> 1) & 0xff };
                     let ne = (rax & !0xff) | c; e::vcpu_setgpr(slot, 0, ne);
+                } else if port == 0x42 && unsafe { PVH_MODE } {
+                    // PVH i8254 channel 2 (i8254_delay): LSB/MSB divisor write, TSC-derived read.
+                    let now = { let lo:u32; let hi:u32; unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); } ((hi as u64)<<32)|lo as u64 };
+                    if is_in {
+                        let el = (now.wrapping_sub(pit_tsc_at_prog) as u128 * 1_193_182u128 / 2_900_000_000u128) as u64;
+                        let cnt = if pit_divisor == 0 { 0 } else { (pit_divisor as u64).wrapping_sub(el % (pit_divisor as u64 + 1)) };
+                        let ne = (rax & !0xff) | (cnt & 0xff); e::vcpu_setgpr(slot, 0, ne);
+                    } else {
+                        if pit_div_first { pit_read_lo = (rax & 0xff) as u8; pit_div_first = false; }
+                        else { pit_divisor = (((rax & 0xff) as u32) << 8) | (pit_read_lo as u32); if pit_divisor == 0 { pit_divisor = 0x10000; } pit_div_first = true; pit_tsc_at_prog = now; }
+                    }
+                } else if port == 0x61 && is_in && unsafe { PVH_MODE } {
+                    // Port B bit5 = OUT2: 0 while channel-2 delay runs, 1 at terminal count.
+                    let now = { let lo:u32; let hi:u32; unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); } ((hi as u64)<<32)|lo as u64 };
+                    let el = (now.wrapping_sub(pit_tsc_at_prog) as u128 * 1_193_182u128 / 2_900_000_000u128) as u64;
+                    let out2 = if pit_divisor == 0 || el >= pit_divisor as u64 { 0x20u64 } else { 0 };
+                    let ne = (rax & !0x20) | out2; e::vcpu_setgpr(slot, 0, ne);
                 }
                 if port == 0x70 && !is_in {
                     rtc_index = (rax & 0xff) as u8;
