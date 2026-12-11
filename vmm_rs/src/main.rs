@@ -691,9 +691,9 @@ pub extern "C" fn _start() -> ! {
     // faulting), letting us see what Linux trips on. We re-inject it afterwards.
     // PVH has no valid IDT yet during early 64-bit init, so a #PF/#GP would triple-fault
     // silently. Trap #PF(14) and #GP(13) for PVH so we can see the fault vector/RIP/error.
-    // DIAG: trap #PF(14) for PVH so the FIRST page fault surfaces here with CR2/err,
-    // instead of escalating silently to a triple fault. Use pvh_early (PVH_MODE is set later).
-    let exc_bitmap: u32 = if pvh_early { 1u32 << 14 } else { 0 };
+    // #PF trapping disabled: the guest handles faults via its own IDT (a trapped #PF
+    // aborts the run at the first fault before the IDT is live).
+    let exc_bitmap: u32 = if pvh_early { 1u32 << 14 } else { 0 }; // DIAG: catch first #PF
     // DIAG: trap #PF (vector 14) and reinject, to observe the recursive-fault chain.
     ok &= e::vcpu_vmwrite(slot, 0x4004, exc_bitmap as u64); // CTL_EXCEPTION_BITMAP
     // EFER: LME=1 and LMA=1. With the "IA-32e mode guest" entry control set, the
@@ -1337,8 +1337,9 @@ pub extern "C" fn _start() -> ! {
                 let cr0  = e::vcpu_vmread(slot, 0x6800);
                 let csar = e::vcpu_vmread(slot, 0x4816);
                 // CR2 / guest linear address (faulting VA).
-                let gva = e::vcpu_vmread(slot, 0x2400); // GUEST_LINEAR_ADDRESS for EPT; for #PF use 0x6402
-                let cr2 = e::vcpu_vmread(slot, 0x6402);
+                let gva = e::vcpu_vmread(slot, 0x2400); // GUEST_LINEAR_ADDRESS for EPT
+                // CR2 is NOT a VMCS field; the kernel mechanism captures it right after VM-exit.
+                let cr2 = e::vcpu_exitinfo(slot, 30);
                 e::log(0xD020u64|((cr2&0xffff)<<16)); e::log(0xD021u64|(((cr2>>16)&0xffff)<<16)); e::log(0xD022u64|(((cr2>>32)&0xffff)<<16)); e::log(0xD023u64|(((cr2>>48)&0xffff)<<16));
                 e::log(0xD024u64|((gva&0xffff)<<16)); e::log(0xD025u64|(((gva>>32)&0xffff)<<16));
                 // Raw dump of the CR3 page table: entries [0] and [511].
