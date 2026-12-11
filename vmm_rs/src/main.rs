@@ -777,12 +777,17 @@ pub extern "C" fn _start() -> ! {
                 // Xen/PVH path; a KVM signature made FreeBSD fall through to a broken branch
                 // (jump to 0). Linux doesn't care (it uses its own boot_params path).
                 if leaf == 0x4000_0000 {
-                    // Max basic hypervisor leaf = 0x40000010 (TSC-frequency leaf). FreeBSD's
-                    // LAPIC calibration checks this before reading EBX from 0x40000010; if it's
-                    // < 0x40000010 it skips the TSC-freq leaf and computes frequency 0 ->
-                    // divide fault (trap 18). No Xen/KVM signature in EBX/ECX/EDX intentionally
-                    // (plain-PVH guests must not think they're on Xen).
-                    a = 0x4000_0010; b = 0; c = 0; d = 0;
+                    // Present the KVM hypervisor signature ("KVMKVMKVM") with max basic leaf
+                    // 0x40000010. FreeBSD's LAPIC calibration reads EBX from leaf 0x40000010 (TSC
+                    // KHz) ONLY when this max leaf allows it; without it lapic_timer_frequency=0
+                    // -> divide fault (trap 18). FreeBSD has first-class KVM-guest support, so a
+                    // clean KVM signature (not Xen) is the correct, self-consistent description.
+                    if unsafe { PVH_MODE } {
+                        a = 0x4000_0010;          // max basic hypervisor leaf
+                        b = 0x4b4d_564b;          // "KVMK"
+                        c = 0x564b_4d56;          // "VMKV"
+                        d = 0x0000_004d;          // "M\0\0\0"
+                    } else { a = 0; b = 0; c = 0; d = 0; }
                 }
                 // No Xen version/feature signatures: FreeBSD must NOT think it is on Xen
                 // (0x40000001 = xenver would route it to the hypercall-dependent Xen-PV path).
