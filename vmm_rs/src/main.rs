@@ -1270,6 +1270,7 @@ pub extern "C" fn _start() -> ! {
                 e::log(0xDE91u64 | (((n as u64) & 0xffff) << 16));
                 e::log(0xE100u64 | ((cr3 & 0xffff) << 16)); e::log(0xE101 | (((cr3>>16)&0xffff)<<16)); e::log(0xE102 | (((cr3>>32)&0xffff)<<16));
                 e::log(0xE103u64 | ((cr0 & 0xffff) << 16));
+                e::log(0xE107u64 | (((cr0>>16)&0xffff) << 16)); // CR0 bit31 (PG) lives here
                 e::log(0xE104u64 | ((rip & 0xffff) << 16)); e::log(0xE105 | (((rip>>16)&0xffff)<<16)); e::log(0xE106 | (((rip>>32)&0xffff)<<16));
                 {
                     let c = cr3 & !0xfffu64;
