@@ -161,6 +161,14 @@ unsafe fn virtio_mmio_access(rgn_va: usize, off: u64, is_write: bool, size: usiz
         _ => { if is_write { } else { rdval = 0; } }
     }
     if off == 0x044 && is_write { virtio_process_queue(rgn_va); }
+    if (off == 0x010 || off == 0x014 || off == 0x020 || off == 0x024) && cnt48v <= 60 {
+        cnt48v += 1;
+        e::log(0xDEE0u64|((off&0xffff)<<16));
+        e::log(0xDEE1u64|((if is_write {1u64}else{0})<<16));
+        e::log(0xDEE2u64|((val&0xffff)<<16));
+        e::log(0xDEE3u64|((rdval&0xffff)<<16));
+        e::log(0xDEE4u64|((VIRT_FSEL as u64&0xffff)<<16));
+    }
     rdval
 }
 
