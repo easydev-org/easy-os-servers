@@ -684,6 +684,19 @@ pub extern "C" fn _start() -> ! {
                 let msrw = e::vcpu_getgpr(slot, RCX) as u32;
 
                 if msrw==0xc0000081||msrw==0xc0000082||msrw==0xc0000084 { e::log(0xCB91u64 | (((n as u64)&0xffff) << 16)); e::log(0xCB92u64 | (((msrw as u64)&0xffff) << 16)); }
+                if msrw == 0x4b56_4d00 {
+                    // MSR_KVM_WALL_CLOCK_NEW: EAX:EDX = GPA of pvclock_wall_clock. Fill it.
+                    let gpa = (e::vcpu_getgpr(slot, RAX) & 0xffff_ffff)
+                            | ((e::vcpu_getgpr(slot, RDX) & 0xffff_ffff) << 32);
+                    if gpa != 0 && gpa < 0x0fff_0000 {
+                        let base = rgn_va + gpa as usize;
+                        unsafe {
+                            core::ptr::write_volatile(base as *mut u32, 1u32);      // version
+                            core::ptr::write_volatile((base+4) as *mut u32, 0u32);  // sec
+                            core::ptr::write_volatile((base+8) as *mut u32, 0u32);  // nsec
+                        }
+                    }
+                }
                 if msrw == 0x4b56_4d01 {
                     // MSR_KVM_SYSTEM_TIME_NEW: EAX:EDX = GPA | enable(bit0). Record it; we fill the
                     // pvclock struct on each exit.
