@@ -475,6 +475,7 @@ pub extern "C" fn _start() -> ! {
     let mut rtc_index = 0u8;
     let mut pit_divisor: u32 = 0x10000;
     let mut pit_latch: u8 = 0; // 0=none, else channel mode for readback
+    let mut pit_prog = false; // guest has programmed PIT channel 0 (IRQ0 timer)
     let mut io_log = 0u32;
     let mut tick_cnt = 0u32;
     let mut tsd_wr = 0u32;
@@ -861,14 +862,11 @@ pub extern "C" fn _start() -> ! {
                 // userspace write the serial console via `out` to 0x3f8. Without this
                 // the bytes were silently discarded and no guest output ever appeared.
                 // This is what makes `Run /init` / `[init] Hello ...` visible.
-                if !is_in && port >= 0x3f8 && port <= 0x3ff {
-                    if port == 0x3f8 {
-                        e::console_put((rax & 0xff) as u8);
-                    }
-                    // 0x3f9..0x3ff (IER/IIR/LCR/MCR/LSR/MSR/SCR) are ignored.
-                } else if port == 0x43 && !is_in {
-                    // control word: select channel 0 (bits 6-7=00) and mode
+                if port == 0x43 && !is_in {
+                    // control word: select channel 0 (bits 6-7=00) and mode.
+                    // Mark PIT as programmed so we can start delivering IRQ0 ticks.
                     pit_latch = ((rax >> 6) & 0x3) as u8; // 0 = channel 0 latch cmd
+                    if ((rax >> 6) & 0x3) == 0 { pit_prog = true; }
                 } else if port == 0x40 && !is_in {
                     // channel 0 divisor low/high byte (keep last 16 bits written)
                     pit_divisor = ((pit_divisor >> 8) | (((rax & 0xff) as u32) << 8)) & 0xffff;
@@ -964,9 +962,14 @@ pub extern "C" fn _start() -> ! {
                     // Only inject once the guest has finished early IDT/PIC setup and is
                     // into its initcall phase (a high preempt-exit count); injecting during
                     // the decompressor/early-boot corrupts it. Start after ~30k exits.
-                    // Timer injection disabled: the guest's clock advances via its own
-                    // PIT/APIC emulation; injecting IRQ0 from here corrupted early boot.
-                    // (Kept off; see notes.) the STAR fix below is what removed the guard.
+                    // Deliver the PIT channel-0 tick (IRQ0 -> vector 0x20) once the guest
+                    // has programmed the PIT. The guest's jiffies clock froze at boot
+                    // otherwise, stalling hung_task and all timed waits. We only start
+                    // after pit_prog (set on the 0x43 control-word write) so early boot
+                    // (before the IDT/PIC are ready) is untouched.
+                    if pit_prog && (cnt_oth % 4) == 0 {
+                        e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | 0x20);
+                    }
                 }
 
                 if cnt_oth % 5000 == 0 {
