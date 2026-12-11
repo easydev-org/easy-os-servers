@@ -111,7 +111,8 @@ static mut DISK_VA: usize = 0;         // host VA of the disk backing region
 static mut DISK_SECTORS: u64 = 0;      // capacity in 512-byte sectors
 static mut VIRT_DEVFEAT: u64 = 1u64<<32;  // VIRTIO_F_VERSION_1 (bit32); low word 0
 static mut VIRT_STATUS: u32 = 0;
-static mut VIRT_FSEL: u32 = 0; // device features select (0=low,1=high)
+static mut VIRT_FSEL: u32 = 0;
+static mut cnt48v: u32 = 0; // device features select (0=low,1=high)
 static mut VIRT_QNUM_MAX: u32 = 0;
 static mut VIRT_QDESC: u64 = 0;        // guest physical addr of descriptor table
 static mut VIRT_QAVAIL: u64 = 0;       // guest physical addr of avail ring
@@ -198,6 +199,7 @@ unsafe fn handle_mmio_mov(rgn_va: usize, slot: usize, cr3: u64, rip: u64, gpa: u
     // REX.W present? (0x48 prefix). We only look at the simple non-REX path here; Linux uses
     // 32-bit MMIO accesses for virtio-mmio, so size=4 is the common case.
     let off = gpa - VIRT_BASE;
+    if unsafe { VIRT_BASE } != 0 && (cnt48v <= 20) { cnt48v += 1; e::log(0xDEB8u64|((off&0xffff)<<16)); e::log(0xDEB9u64|((if is_write{1u64}else{0} | ((size as u64)<<8) | ((reg_field as u64)<<16))<<16)); }
     if is_write {
         let v = if is_imm {
             if size == 1 { b1 as u64 } else { gread(rgn_va, rip+2, 4) }
