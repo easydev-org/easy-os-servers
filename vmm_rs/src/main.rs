@@ -901,7 +901,17 @@ pub extern "C" fn _start() -> ! {
         // without reloading it, the timer stays expired and never fires again -> the guest spins
         // forever with no VM-exits (the observed freeze). Rewriting each iteration guarantees a
         // periodic exit regardless of which exit reason occurred.
-        e::vcpu_vmwrite(slot, 0x482e, 0x4000);
+        // FreeBSD/NetBSD pmap 32->64 transition: the trampoline clears CR0.PG, sets EFER.LME, sets
+        // CR3, restores CR0.PG, then lret to a 64-bit CS. If a preemption-timer VM-exit lands in the
+        // window where LME=1 but PG=0, the kernel's long-mode reconcile forces IA32E off -> the lret
+        // triple-faults. Disable the preemption timer ONLY in that precise mid-transition window
+        // (LME set AND PG clear) so the trampoline runs uninterrupted; the initial PVH stub (LME=0)
+        // and normal long mode (PG=1) keep it enabled.
+        let pvh_mid = unsafe { PVH_MODE }
+            && (e::vcpu_vmread(slot, 0x2806) & (1u64<<8)) != 0   // EFER.LME set
+            && (e::vcpu_vmread(slot, 0x6800) & (1u64<<31)) == 0; // CR0.PG clear
+        if pvh_mid { e::vcpu_vmwrite(slot, 0x482e, 0); }
+        else { e::vcpu_vmwrite(slot, 0x482e, 0x4000); }
         let reason = e::vcpu_run(slot);
         n += 1;
         // Poll the virtio backing-page queue every exit: writes (queue addresses, avail idx, notify)
