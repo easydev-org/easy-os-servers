@@ -407,7 +407,7 @@ pub extern "C" fn _start() -> ! {
     // faulting), letting us see what Linux trips on. We re-inject it afterwards.
     // PVH has no valid IDT yet during early 64-bit init, so a #PF/#GP would triple-fault
     // silently. Trap #PF(14) and #GP(13) for PVH so we can see the fault vector/RIP/error.
-    let exc_bitmap: u32 = 0; // let the guest handle all faults via its own IDT (trapping #PF broke early pmap)
+    let exc_bitmap: u32 = if pvh_early { (1 << 14) | (1 << 13) } else { 0 }; // DIAG
     // DIAG: trap #PF (vector 14) and reinject, to observe the recursive-fault chain.
     ok &= e::vcpu_vmwrite(slot, 0x4004, exc_bitmap as u64); // CTL_EXCEPTION_BITMAP
     // EFER: LME=1 and LMA=1. With the "IA-32e mode guest" entry control set, the
@@ -929,6 +929,19 @@ pub extern "C" fn _start() -> ! {
                 let cr3  = e::vcpu_vmread(slot, 0x6802);
                 let cr0  = e::vcpu_vmread(slot, 0x6800);
                 let csar = e::vcpu_vmread(slot, 0x4816);
+                // CR2 / guest linear address (faulting VA).
+                let gva = e::vcpu_vmread(slot, 0x2400); // GUEST_LINEAR_ADDRESS for EPT; for #PF use 0x6402
+                let cr2 = e::vcpu_vmread(slot, 0x6402);
+                e::log(0xD020u64|((cr2&0xffff)<<16)); e::log(0xD021u64|(((cr2>>16)&0xffff)<<16)); e::log(0xD022u64|(((cr2>>32)&0xffff)<<16)); e::log(0xD023u64|(((cr2>>48)&0xffff)<<16));
+                e::log(0xD024u64|((gva&0xffff)<<16)); e::log(0xD025u64|(((gva>>32)&0xffff)<<16));
+                // Raw dump of the CR3 page table: entries [0] and [511].
+                {
+                    let c = e::vcpu_vmread(slot, 0x6802) & !0xfffu64;
+                    let r = |off:u64| -> u64 { unsafe { core::ptr::read_volatile((rgn_va + ((c+off) as usize & 0x0fffffff)) as *const u64) } };
+                    let p0=r(0); let p511=r(511*8);
+                    e::log(0xD030u64|((p0&0xffff)<<16)); e::log(0xD031u64|(((p0>>16)&0xffff)<<16)); e::log(0xD032u64|(((p0>>32)&0xffff)<<16));
+                    e::log(0xD033u64|((p511&0xffff)<<16)); e::log(0xD034u64|(((p511>>16)&0xffff)<<16)); e::log(0xD035u64|(((p511>>32)&0xffff)<<16));
+                }
                 e::log(0xE000u64 | (((info & 0xff) as u64) << 16));   // vector
                 e::log(0xE001u64 | ((errc & 0xffff) << 16));          // error code
                 e::log(0xE002u64 | ((rip & 0xffff) << 16));
