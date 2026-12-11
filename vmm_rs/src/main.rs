@@ -527,7 +527,7 @@ pub extern "C" fn _start() -> ! {
                 e::log(0xE506u64|((e::vcpu_exitinfo(slot,0)&0xffff)<<16));
             }
         }
-        if n == 38000 { e::vcpu_vmwrite(slot, 0x4004, (1u64<<14)); } // DIAG: start trapping #PF late
+        if n == 38000 { e::vcpu_vmwrite(slot, 0x4004, (1u64<<14)); } // DIAG: trap #PF from userspace
         if n <= 40 { e::log(0xC700u64 | (((n as u64) & 0xffff) << 16)); e::log(0xC701u64 | ((reason & 0xffff) << 16)); }
         if (n <= 6 || (n>=3000 && n<=3010)) { let rp = e::vcpu_vmread(slot,0x681e); e::log(0xC800u64|(((n as u64)&0xffff)<<16)); e::log(0xC801u64|((reason&0xffff)<<16)); e::log(0xC802u64|((rp&0xffff)<<16)); e::log(0xC803u64|(((rp>>16)&0xffff)<<16)); }
         if reason == 0xFFFF || reason == u64::MAX {
@@ -744,13 +744,11 @@ pub extern "C" fn _start() -> ! {
                 let errc = e::vcpu_vmread(slot, 0x4406);
                 let vec = info & 0xff;
                 if vec == 14 {
-                    // #PF intercepted (DIAG). Log first ones (CR2/RIP/RSP/CS/err),
-                    // then reinject the fault so the guest continues its own handling.
-                    let cr2 = e::vcpu_vmread(slot, 0x640a);
+                    let cr2 = e::vcpu_vmread(slot, 0x6804);
                     let cs = e::vcpu_vmread(slot, 0x0802);
                     let rip2 = e::vcpu_vmread(slot, 0x681e);
                     let rsp2 = e::vcpu_vmread(slot, 0x681c);
-                    if pf_cnt < 48 {
+                    if pf_cnt < 40 {
                         e::log(0xF500u64|(((n as u64)&0xffff)<<16));
                         e::log(0xF501u64|((errc&0xffff)<<16));
                         e::log(0xF502u64|((cs&0xffff)<<16));
@@ -760,10 +758,8 @@ pub extern "C" fn _start() -> ! {
                         e::log(0xF509u64|((rsp2&0xffff)<<16)); e::log(0xF50Au64|(((rsp2>>16)&0xffff)<<16));
                     }
                     pf_cnt += 1;
-                    // Reinject as hardware exception (type 3 <<8), error code from the exit.
-                    let intr = 0x8000_0000u64 | (1u64<<11) | 14u64 | (3u64<<8); // valid|deliver-err|hw-exc|vec14
-                    e::vcpu_vmwrite(slot, 0x4016, intr);   // VM_ENTRY_INTR_INFO
-                    e::vcpu_vmwrite(slot, 0x4018, errc);    // VM_ENTRY_EXCEPTION_ERROR_CODE
+                    e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64|(1u64<<11)|14u64|(3u64<<8));
+                    e::vcpu_vmwrite(slot, 0x4018, errc);
                     continue;
                 }
                 let rip  = e::vcpu_vmread(slot, 0x681e);
