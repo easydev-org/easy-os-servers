@@ -381,7 +381,7 @@ pub extern "C" fn _start() -> ! {
                 // virtio_blk_config: capacity(u64)@0, size_max(u32)@8, seg_max(u32)@12,
                 // geometry@16(4 u8+pad), blk_size(u32)@20, ... Fill a full, sane config so probe
                 // (which validates several fields) succeeds.
-                core::ptr::write_volatile(c as *mut u32, (sec & 0xffff_ffff) as u32);
+                core::ptr::write_volatile(c as *mut u32, 0x00ABCDEFu32); // TEST distinctive capacity
                 core::ptr::write_volatile((c+4) as *mut u32, ((sec >> 32) & 0xffff_ffff) as u32);
                 core::ptr::write_volatile((c+8) as *mut u32, 0);        // size_max (0 = no max)
                 core::ptr::write_volatile((c+12) as *mut u32, 128);     // seg_max
