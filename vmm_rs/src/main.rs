@@ -1744,6 +1744,23 @@ pub extern "C" fn _start() -> ! {
                     e::log(0xDB35u64|((rd(0x3E0) as u64 & 0xffff)<<16));   // divide
                     e::log(0xDB36u64|((tsd_wr as u64 & 0xffff)<<16));      // TSC-deadline writes
                 }
+                // clockcalib hang instrumentation: when spinning at the wait loop
+                // (0x80984662: call r12=getcount; cmp rax,r13; jb), dump the target r13, the
+                // getcount return (~current_count) and the raw current count so we can see why
+                // the comparison never satisfies. Log once every 3000 timer exits.
+                {
+                    let rp = e::vcpu_vmread(slot, 0x681e);
+                    if (rp & 0xffff_ffff) == 0x80984662 && n % 3000 == 0 {
+                        let cur = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x390) as *const u32) };
+                        let init = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x380) as *const u32) };
+                        let r13 = e::vcpu_getgpr(slot, 13);
+                        let rax = e::vcpu_getgpr(slot, 0);
+                        e::log(0xDC00u64|((cur & 0xffff)<<16)); e::log(0xDC01|(((cur as u64>>16)&0xffff)<<16));
+                        e::log(0xDC02u64|((init & 0xffff)<<16)); e::log(0xDC03|(((init as u64>>16)&0xffff)<<16));
+                        e::log(0xDC04u64|((r13 & 0xffff)<<16)); e::log(0xDC05|(((r13>>16)&0xffff)<<16)); e::log(0xDC06|(((r13>>32)&0xffff)<<16));
+                        e::log(0xDC07u64|((rax & 0xffff)<<16)); e::log(0xDC08|(((rax>>16)&0xffff)<<16)); e::log(0xDC09|(((rax>>32)&0xffff)<<16));
+                    }
+                }
                 // Preemption-timer exit: this is our clock. kvmclock gives the guest time READINGS
                 // but NOT interrupts; the scheduler/timer-wheel only advances when a real timer IRQ
                 // is DELIVERED. So we synthesize a ~100 Hz IRQ0 here, once kvmclock is live (the
