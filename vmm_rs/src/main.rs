@@ -971,9 +971,17 @@ pub extern "C" fn _start() -> ! {
                         e::log(0xDE77u64|(((cnt_oth as u64)&0xffff)<<16));
                         e::log(0xDE78u64|((pit_prog as u64)<<16));
                     }
-                    if pit_prog && (cnt_oth % 4) == 0 {
-                        e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | 0x20);
-                        if cnt_oth % 200 == 0 { e::log(0xDE79u64|(((cnt_oth as u64)&0xffff)<<16)); }
+                    // Read the guest's LAPIC LVT timer vector (it programs the fake
+                    // APIC MMIO scratch at 0x0FE03000+0x320). If the guest armed the
+                    // APIC timer with a valid vector, deliver it so jiffies advance.
+                    let lvt = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x320) as *const u32) };
+                    let vec = (lvt & 0xff) as u64;
+                    if vec >= 0x20 && vec < 0xf0 && (cnt_oth % 4) == 0 {
+                        e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | vec);
+                    }
+                    if cnt_oth % 2000 == 0 {
+                        e::log(0xDE79u64|(((cnt_oth as u64)&0xffff)<<16));
+                        e::log(0xDE7Au64|((lvt as u64 & 0xffff)<<16));
                     }
                 }
 
