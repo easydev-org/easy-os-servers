@@ -160,8 +160,8 @@ unsafe fn virtio_mmio_access(rgn_va: usize, off: u64, is_write: bool, size: usiz
         }
         _ => { if is_write { } else { rdval = 0; } }
     }
-    // QueueNotify special-case (0x044) handled above via duplicate arm ordering; ensure process:
     if off == 0x044 && is_write { virtio_process_queue(rgn_va); }
+    if !is_write && (off == 0 || off == 4 || off == 8 || off == 0xc) && cnt48v <= 30 { e::log(0xDED0u64|((off&0xffff)<<16)); e::log(0xDED1u64|((rdval&0xffff)<<16)); }
     rdval
 }
 
