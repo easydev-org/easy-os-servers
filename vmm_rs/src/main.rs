@@ -1059,6 +1059,13 @@ pub extern "C" fn _start() -> ! {
                 if leaf == 7 && sub == 0 {
                     b &= !(1u32 << 10); // INVPCID (nested VMX #UD)
                     b &= !(1u32 << 0);  // FSGSBASE (rdfsbase/rdgsbase -> #UD in current_save_fsgs)
+                    // LA57 (ECX bit 16): our EPT/workspace and guest bootstrap tables are
+                    // 4-level only. Advertising 5-level paging makes FreeBSD take its
+                    // `la57_trampoline` path (sets CR4.LA57, swaps CR3 mid-flight, and the
+                    // EFER/CR3 sequence is very sensitive to our MSR exits) -> it installs a
+                    // pmap whose PDE[4] is still 0 and triple-faults at pmap_bootstrap. Mask
+                    // it so the guest uses the standard 4-level pmap path (as on non-LA57 KVM).
+                    c &= !(1u32 << 16);
                 }
                 // Extended-topology leaves (0xB/0x1F): report "not present" (all zero) so
                 // detect_extended_topology() terminates instead of looping on our values.
@@ -1168,13 +1175,20 @@ pub extern "C" fn _start() -> ! {
                         let cur = e::vcpu_vmread(slot, 0x2806);
                         let new = (cur & (1 << 10)) | (val & !(1u64 << 10));
                         e::vcpu_vmwrite(slot, 0x2806, new);
-                        // PVH long-mode entry: FreeBSD's pmap trampoline sets EFER.LME then enables
-                        // CR0.PG and does a far return to a 64-bit CS -- all with no VM-exit between.
-                        // Preemptively enable the VMX IA-32e entry control the instant LME is set so
-                        // the post-lret re-entry doesn't fail "invalid guest state" (triple fault).
+                        // PVH long-mode entry: the guest sets EFER.LME, then CR0.PG, then far-jumps
+                        // to a 64-bit CS. IA-32e entry control must be 1 ONLY when CR0.PG is also 1
+                        // (IA32E=1 while PG=0 is invalid guest state -> reason 33). The kernel's
+                        // run() reconcile derives this from the guest's own state each entry, so we
+                        // only need to pre-set it here when the guest has ALREADY enabled paging at
+                        // the moment of this WRMSR (avoids a stale entry-control value).
                         if unsafe { PVH_MODE } && (new & (1u64<<8)) != 0 {
+                            let cr0 = e::vcpu_vmread(slot, 0x6800);
                             let entc = e::vcpu_vmread(slot, CTL_ENTRY);
-                            if entc & (1u64<<9) == 0 { e::vcpu_vmwrite(slot, CTL_ENTRY, entc | (1u64<<9)); }
+                            if (cr0 & (1u64<<31)) != 0 {
+                                if entc & (1u64<<9) == 0 { e::vcpu_vmwrite(slot, CTL_ENTRY, entc | (1u64<<9)); }
+                            } else if entc & (1u64<<9) != 0 {
+                                e::vcpu_vmwrite(slot, CTL_ENTRY, entc & !(1u64<<9));
+                            }
                         }
                     }
                     0xc0000101 => { // GS_BASE: VMCS guest field (hardware save/restore)
