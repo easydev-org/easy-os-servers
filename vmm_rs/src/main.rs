@@ -492,36 +492,24 @@ pub extern "C" fn _start() -> ! {
     for _ in 0..300000 {
         let reason = e::vcpu_run(slot);
         n += 1;
-        if n == 999999 {
-            // Dump candidate TSS at guest 0x3000: rsp0 at +4
-            let r0 = unsafe { core::ptr::read_volatile((rgn_va + 0x3000 + 4) as *const u64) };
-            e::log(0xD110u64|((r0&0xffff)<<16)); e::log(0xD111|(((r0>>16)&0xffff)<<16)); e::log(0xD112|(((r0>>32)&0xffff)<<16)); e::log(0xD113|(((r0>>48)&0xffff)<<16));
-            // also what's at 0x3000 raw first 16 bytes
-            // scan low guest RAM for TSS.rsp0-like values (fff...c000 task stacks)
-            let mut found=0u32; let mut fa=0u64; let mut fv=0u64;
-            let mut off=0x1000usize;
-            while off < 0x2000000 {
-                let w=unsafe{core::ptr::read_volatile((rgn_va+off) as *const u64)};
-                if (w & 0xffff_ffff_0000_0000u64)==0xffff_c900_0000_0000u64 && (w & 0xfff)==0 {
-                    found+=1; if fa==0 { fa=off as u64; fv=w; }
-                }
-                off+=8;
-            }
-            e::log(0xD120u64|(((found as u64)&0xffff)<<16));
-            e::log(0xD121u64|((fa&0xffff)<<16)); e::log(0xD122u64|(((fa>>16)&0xffff)<<16)); e::log(0xD123u64|(((fa>>32)&0xffff)<<16));
-            e::log(0xD124u64|((fv&0xffff)<<16)); e::log(0xD125u64|(((fv>>16)&0xffff)<<16)); e::log(0xD126u64|(((fv>>32)&0xffff)<<16)); e::log(0xD127u64|(((fv>>48)&0xffff)<<16));
-            let a=unsafe{core::ptr::read_volatile((rgn_va+0x3000) as *const u64)};
-            let b=unsafe{core::ptr::read_volatile((rgn_va+0x3008) as *const u64)};
-            e::log(0xD114u64|((a&0xffff)<<16)); e::log(0xD115|(((a>>16)&0xffff)<<16));
-            e::log(0xD116u64|((b&0xffff)<<16)); e::log(0xD117|(((b>>16)&0xffff)<<16));
+        // Periodic guest TR/GS sampler: learn the guest's real TSS base across boot.
+        if n==1 || n==50 || n==200 || n==700 || n==2000 || n==5000 || n==12000 || n==30000 || n==60000 || n==120000 || n==200000 {
             let trb = e::vcpu_vmread(slot, 0x6814);
+            let trs = e::vcpu_vmread(slot, 0x080e);
+            let trl = e::vcpu_vmread(slot, 0x480e);
             let tra = e::vcpu_vmread(slot, 0x4822);
             let gsb = e::vcpu_vmread(slot, 0x6810);
-            let trl = e::vcpu_vmread(slot, 0x480e);
-            e::log(0xD100u64|((trb&0xffff)<<16)); e::log(0xD101|(((trb>>16)&0xffff)<<16)); e::log(0xD102|(((trb>>32)&0xffff)<<16)); e::log(0xD103|(((trb>>48)&0xffff)<<16));
-            e::log(0xD104u64|((tra&0xffff)<<16)); e::log(0xD105|((trb>>0)));
-            e::log(0xD106u64|((trl&0xffff)<<16));
-            e::log(0xD107u64|((gsb&0xffff)<<16)); e::log(0xD108|(((gsb>>16)&0xffff)<<16));
+            let cr3 = e::vcpu_vmread(slot, 0x6802);
+            e::log(0xE200u64 | (((n as u64)&0xffff)<<16));
+            // trb (4 words)
+            e::log(0xE201u64|((trb&0xffff)<<16)); e::log(0xE202u64|(((trb>>16)&0xffff)<<16));
+            e::log(0xE203u64|(((trb>>32)&0xffff)<<16)); e::log(0xE204u64|(((trb>>48)&0xffff)<<16));
+            e::log(0xE205u64|((trs&0xffff)<<16));
+            e::log(0xE206u64|((trl&0xffff)<<16));
+            e::log(0xE207u64|((tra&0xffff)<<16));
+            e::log(0xE208u64|((gsb&0xffff)<<16)); e::log(0xE209u64|(((gsb>>16)&0xffff)<<16));
+            e::log(0xE20Au64|(((gsb>>32)&0xffff)<<16)); e::log(0xE20Bu64|(((gsb>>48)&0xffff)<<16));
+            e::log(0xE20Cu64|((cr3&0xffff)<<16)); e::log(0xE20Du64|(((cr3>>16)&0xffff)<<16));
         }
         if n <= 40 { e::log(0xC700u64 | (((n as u64) & 0xffff) << 16)); e::log(0xC701u64 | ((reason & 0xffff) << 16)); }
         if (n <= 6 || (n>=3000 && n<=3010)) { let rp = e::vcpu_vmread(slot,0x681e); e::log(0xC800u64|(((n as u64)&0xffff)<<16)); e::log(0xC801u64|((reason&0xffff)<<16)); e::log(0xC802u64|((rp&0xffff)<<16)); e::log(0xC803u64|(((rp>>16)&0xffff)<<16)); }
