@@ -564,7 +564,36 @@ pub extern "C" fn _start() -> ! {
         w32(0, 0);                   // version = 0 (even, stable)
     }
     let mut kc_tick = 0u32;
+    // ---- LAPIC timer model (FreeBSD DELAY/calibration) ----
+    // FreeBSD's DELAY() and TSC calibration read the LAPIC current-count (0x390) and expect it to
+    // count DOWN from the init-count (0x380) at a fixed, real rate. With a static count it measures
+    // a bogus TSC frequency (110-272 MHz) and panics "No usable event timer". Model it: the LAPIC
+    // counter decrements at LAPIC_BUS_HZ counts per real second, derived from the host TSC. Then a
+    // calibration that samples over real time sees a consistent rate.
+    let lapic_off: usize = 0x0FE03000;
+    let mut lapic_init_seen: u32 = 0;
+    let mut lapic_base_tsc: u64 = 0;
+    let lapic_bus_hz: u64 = 100_000_000; // 100 MHz LAPIC timer bus
+    let host_tsc_hz: u64 = 2_900_000_000;
+    let read_tsc = || -> u64 { let lo:u32; let hi:u32; unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); } ((hi as u64)<<32)|lo as u64 };
     for _ in 0..300000 {
+        if unsafe { PVH_MODE } {
+            let rd = |off: usize| -> u32 { unsafe { core::ptr::read_volatile((rgn_va + lapic_off + off) as *const u32) } };
+            let wr = |off: usize, v: u32| { unsafe { core::ptr::write_volatile((rgn_va + lapic_off + off) as *mut u32, v) } };
+            let init = rd(0x380);
+            let lvt = rd(0x320);
+            let periodic = (lvt & (1 << 17)) != 0;
+            if init != lapic_init_seen { lapic_init_seen = init; lapic_base_tsc = read_tsc(); }
+            if init != 0 {
+                let now = read_tsc();
+                let elapsed_lapic = (now.wrapping_sub(lapic_base_tsc) as u128 * lapic_bus_hz as u128 / host_tsc_hz as u128) as u64;
+                let initv = init as u64;
+                let count = if elapsed_lapic >= initv {
+                    if periodic { initv - (elapsed_lapic % initv) } else { 0 }
+                } else { initv - elapsed_lapic };
+                wr(0x390, count as u32);
+            }
+        }
         let reason = e::vcpu_run(slot);
         n += 1;
         unsafe { if KVMCLOCK_ON && (n % 8 == 0) { update_kvmclock(rgn_va, KVMCLOCK_GPA); } }
