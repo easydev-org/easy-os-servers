@@ -507,7 +507,7 @@ pub extern "C" fn _start() -> ! {
                 }
                 off+=8;
             }
-            e::log(0xD120u64|((found&0xffff)<<16));
+            e::log(0xD120u64|(((found as u64)&0xffff)<<16));
             e::log(0xD121u64|((fa&0xffff)<<16)); e::log(0xD122u64|(((fa>>16)&0xffff)<<16)); e::log(0xD123u64|(((fa>>32)&0xffff)<<16));
             e::log(0xD124u64|((fv&0xffff)<<16)); e::log(0xD125u64|(((fv>>16)&0xffff)<<16)); e::log(0xD126u64|(((fv>>32)&0xffff)<<16)); e::log(0xD127u64|(((fv>>48)&0xffff)<<16));
             let a=unsafe{core::ptr::read_volatile((rgn_va+0x3000) as *const u64)};
