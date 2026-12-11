@@ -562,6 +562,10 @@ pub extern "C" fn _start() -> ! {
             e::log(0xDB13u64|((idtb&0xffff)<<16)); e::log(0xDB14u64|(((idtb>>32)&0xffff)<<16));
             e::log(0xDB15u64|((grip&0xffff)<<16)); e::log(0xDB16u64|(((grip>>16)&0xffff)<<16));
             e::log(0xDB17u64|((gdtb&0xffff)<<16));
+            let rcx = e::vcpu_getgpr(slot, 1);
+            e::log(0xDB18u64|((rcx&0xffff)<<16)); e::log(0xDB19u64|(((rcx>>16)&0xffff)<<16)); e::log(0xDB1Au64|(((rcx>>32)&0xffff)<<16));
+            let kcg = unsafe { KVMCLOCK_GPA };
+            e::log(0xDB1Bu64|((kcg&0xffff)<<16)); e::log(0xDB1Cu64|(((kcg>>16)&0xffff)<<16));
         }
         if (n <= 6 || (n>=3000 && n<=3010)) { let rp = e::vcpu_vmread(slot,0x681e); e::log(0xC800u64|(((n as u64)&0xffff)<<16)); e::log(0xC801u64|((reason&0xffff)<<16)); e::log(0xC802u64|((rp&0xffff)<<16)); e::log(0xC803u64|(((rp>>16)&0xffff)<<16)); }
         if reason == 0xFFFF || reason == u64::MAX {
