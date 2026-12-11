@@ -514,30 +514,35 @@ pub extern "C" fn _start() -> ! {
     for _ in 0..300000 {
         let reason = e::vcpu_run(slot);
         n += 1;
-        if n>=40000 && n<=47000 && n%500==0 {
-            let cr3 = e::vcpu_vmread(slot, 0x6802);
-            let trb = e::vcpu_vmread(slot, 0x6814);
+        if n>=36000 && n<=52000 && n%200==0 {
+            let cr3 = e::vcpu_vmread(slot, 0x6802) & !0xfffu64;
             let gsb = e::vcpu_vmread(slot, 0x6810);
             let cs  = e::vcpu_vmread(slot, 0x0802);
-            let tss_pa = unsafe { gva_to_gpa(rgn_va, cr3, trb) };
-            // rsp0 at TSS+4
-            let r0 = if tss_pa!=u64::MAX && tss_pa!=0 { unsafe { core::ptr::read_volatile((rgn_va + (tss_pa as usize & 0x0fff_ffff) + 4) as *const u64) } } else { 0 };
-            e::log(0xA100u64|(((n as u64)&0xffff)<<16));
-            e::log(0xA101u64|((cs&0xffff)<<16));
-            e::log(0xA102u64|((tss_pa&0xffff)<<16)); e::log(0xA103u64|(((tss_pa>>16)&0xffff)<<16));
-            e::log(0xA104u64|((r0&0xffff)<<16)); e::log(0xA105u64|(((r0>>16)&0xffff)<<16));
-            e::log(0xA106u64|(((r0>>32)&0xffff)<<16)); e::log(0xA107u64|(((r0>>48)&0xffff)<<16));
-            e::log(0xA108u64|((gsb&0xffff)<<16)); e::log(0xA109u64|(((gsb>>32)&0xffff)<<16));
-            let gpa = unsafe { gva_to_gpa(rgn_va, cr3, gsb) };
-            e::log(0xA10Au64|((gpa&0xffff)<<16)); e::log(0xA10Bu64|(((gpa>>16)&0xffff)<<16));
-            e::log(0xA10Cu64|(((gpa>>32)&0xffff)<<16));
-            // read pcpu_hot.current_task(0) + top_of_stack(8) if GPA in range
-            if gpa!=u64::MAX && gpa < 0x1000_0000 {
-                let tos = unsafe { core::ptr::read_volatile((rgn_va + gpa as usize + 8) as *const u64) };
-                let cur = unsafe { core::ptr::read_volatile((rgn_va + gpa as usize) as *const u64) };
-                e::log(0xA10Du64|((cur&0xffff)<<16)); e::log(0xA10Eu64|(((cur>>32)&0xffff)<<16));
-                e::log(0xA10Fu64|((tos&0xffff)<<16)); e::log(0xA110u64|(((tos>>16)&0xffff)<<16));
-                e::log(0xA111u64|(((tos>>32)&0xffff)<<16)); e::log(0xA112u64|(((tos>>48)&0xffff)<<16));
+            // manual 4-level walk of gsb
+            let rd = |g: u64| -> u64 { unsafe { core::ptr::read_volatile((rgn_va + (g as usize & 0x0fffffff)) as *const u64) } };
+            let mut p = cr3; let mut ok=1u64;
+            let idxs=[(gsb>>39)&0x1ff,(gsb>>30)&0x1ff,(gsb>>21)&0x1ff,(gsb>>12)&0x1ff];
+            let mut lvl=0;
+            for i in 0..4 {
+                let e=rd(p+idxs[i]*8);
+                if e&1==0 { ok=0; break; }
+                if i==1 && e&0x80!=0 { p=(e&0x000f_ffff_c000_0000)|(gsb&0x3fff_ffff); lvl=1; break; }
+                if i==2 && e&0x80!=0 { p=(e&0x000f_ffff_ffe0_0000)|(gsb&0x1f_ffff); lvl=2; break; }
+                p=e&0x000f_ffff_ffff_f000;
+            }
+            let gpa = if ok==1 { if lvl==0 { p+(gsb&0xfff) } else { p } } else { u64::MAX };
+            e::log(0xB100u64|(((n as u64)&0xffff)<<16));
+            e::log(0xB101u64|((cs&0xffff)<<16));
+            e::log(0xB102u64|((gsb&0xffff)<<16)); e::log(0xB103u64|(((gsb>>16)&0xffff)<<16));
+            e::log(0xB104u64|(((gsb>>32)&0xffff)<<16)); e::log(0xB105u64|(((gsb>>48)&0xffff)<<16));
+            e::log(0xB106u64|((gpa&0xffff)<<16)); e::log(0xB107u64|(((gpa>>16)&0xffff)<<16));
+            e::log(0xB108u64|(((gpa>>32)&0xffff)<<16));
+            if gpa!=u64::MAX && gpa<0x1000_0000 {
+                let cur=rd(gpa); let tos=rd(gpa+8);
+                e::log(0xB109u64|((cur&0xffff)<<16)); e::log(0xB10Au64|(((cur>>16)&0xffff)<<16));
+                e::log(0xB10Bu64|(((cur>>32)&0xffff)<<16)); e::log(0xB10Cu64|(((cur>>48)&0xffff)<<16));
+                e::log(0xB10Du64|((tos&0xffff)<<16)); e::log(0xB10Eu64|(((tos>>16)&0xffff)<<16));
+                e::log(0xB10Fu64|(((tos>>32)&0xffff)<<16)); e::log(0xB110u64|(((tos>>48)&0xffff)<<16));
             }
         }
         if n <= 40 { e::log(0xC700u64 | (((n as u64) & 0xffff) << 16)); e::log(0xC701u64 | ((reason & 0xffff) << 16)); }
