@@ -641,7 +641,13 @@ pub extern "C" fn _start() -> ! {
                 break;
             }
             2 => { // triple fault
+                let cr3 = e::vcpu_vmread(slot, 0x6802);
+                let cr0 = e::vcpu_vmread(slot, 0x6800);
+                let rip = e::vcpu_vmread(slot, 0x681e);
                 e::log(0xDE91u64 | (((n as u64) & 0xffff) << 16));
+                e::log(0xE100u64 | ((cr3 & 0xffff) << 16)); e::log(0xE101 | (((cr3>>16)&0xffff)<<16)); e::log(0xE102 | (((cr3>>32)&0xffff)<<16));
+                e::log(0xE103u64 | ((cr0 & 0xffff) << 16));
+                e::log(0xE104u64 | ((rip & 0xffff) << 16)); e::log(0xE105 | (((rip>>16)&0xffff)<<16)); e::log(0xE106 | (((rip>>32)&0xffff)<<16));
                 break;
             }
             0 => {
