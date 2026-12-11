@@ -314,17 +314,37 @@ pub extern "C" fn _start() -> ! {
                 if let Some(va) = vao {
                     let pa = e::region_phys(rg);
                     if pa != 0 && pa != u64::MAX {
-                        let msrs: [u32;4] = [0xc0000081, 0xc0000082, 0xc0000083, 0xc0000084];
+                        // 6 entry-load entries: STAR/LSTAR/CSTAR/FMASK then GS_BASE/KGS.
+                        // GS_BASE(4) and KERNEL_GS_BASE(5) sit at offsets 64/80 so the
+                        // 2-entry VM-exit store list (which writes back the post-`swapgs`
+                        // physical MSRs) lands EXACTLY on them. Together the two lists
+                        // preserve the guest's swapgs phase across every VM-exit: without
+                        // the store list, KERNEL_GS_BASE reverted to 0 and the guest's
+                        // syscall `swapgs` produced GS=0 -> recursive #PF -> stack guard.
+                        let msrs: [u32;6] = [0xc0000081, 0xc0000082, 0xc0000083, 0xc0000084,
+                                             0xc0000101, 0xc0000102];
                         for (i,&m) in msrs.iter().enumerate() {
                             let e0 = va + i*16;
                             unsafe {
                                 core::ptr::write_unaligned(e0 as *mut u32, m);
                                 core::ptr::write_unaligned((e0+4) as *mut u32, 0);
-                                core::ptr::write_unaligned((e0+8) as *mut u64, 0); // filled after guest WRMSR
+                                core::ptr::write_unaligned((e0+8) as *mut u64, 0); // filled on WRMSR
                             }
                         }
-                        ok &= e::vcpu_vmwrite(slot, 0x401a, 4);      // ENTRY_MSR_LOAD_COUNT
+                        ok &= e::vcpu_vmwrite(slot, 0x401a, 6);      // ENTRY_MSR_LOAD_COUNT
                         ok &= e::vcpu_vmwrite(slot, 0x401c, pa);     // ENTRY_MSR_LOAD_ADDR (host phys)
+                        // VM-exit store list: capture post-execution GS_BASE/KGS from the
+                        // physical MSRs into entry slots 4/5 (pa+64, pa+80).
+                        unsafe {
+                            core::ptr::write_unaligned((va+96) as *mut u32, 0xc0000101);
+                            core::ptr::write_unaligned((va+100) as *mut u32, 0);
+                            core::ptr::write_unaligned((va+104) as *mut u64, 0);
+                            core::ptr::write_unaligned((va+112) as *mut u32, 0xc0000102);
+                            core::ptr::write_unaligned((va+116) as *mut u32, 0);
+                            core::ptr::write_unaligned((va+120) as *mut u64, 0);
+                        }
+                        ok &= e::vcpu_vmwrite(slot, 0x4016, 2);      // EXIT_MSR_STORE_COUNT
+                        ok &= e::vcpu_vmwrite(slot, 0x4018, pa + 64); // EXIT_MSR_STORE_ADDR
                         let ent2 = e::vcpu_vmread(slot, CTL_ENTRY) | (1 << 13);
                         ok &= e::vcpu_vmwrite(slot, CTL_ENTRY, ent2);
                         unsafe { MSR_LIST_VA = va as u64; MSR_LIST_PA = pa; }
