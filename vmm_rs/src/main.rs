@@ -187,39 +187,43 @@ pub extern "C" fn _start() -> ! {
         // Map the LAPIC MMIO page 0xFEE00000 (gpa) to a scratch page so the kernel's
         // early APIC base read/write doesn't EPT-fault (no real LAPIC in our guest).
         {
-            // GPA 0xFEE00000 -> PML4 idx 0, PDPT idx (0xFEE00000>>30)&0x1ff, PD/PT.
-            let g = 0xFEE00000u64;
-            let pm_i = 0usize; // 0
-            let pdpt_i = ((g >> 30) & 0x1ff) as usize;
-            let pd_i = ((g >> 21) & 0x1ff) as usize;
-            let pt_i = ((g >> 12) & 0x1ff) as usize;
-            // Carve private tables at fixed free pages in the top area.
+            let pm_i = 0usize; // PML4 idx 0 (all these MMIO bases are < 512GB)
+            // Carve private tables at fixed free pages in the top area (above 254MiB RAM).
             const L_PDPT: usize = 0x0FE00000;
             const L_PD: usize = 0x0FE01000;
-            const L_PT: usize = 0x0FE02000;
-            const L_SCRATCH: usize = 0x0FE03000;
-            // EPT_PML4[0] already points to EPT_PDPT; add pdpt entry.
+            const L_PT: usize = 0x0FE02000;     // LAPIC PT (PD idx for 0xFEE00000)
+            const L_SCRATCH: usize = 0x0FE03000; // LAPIC backing
+            const L_PT_IO: usize = 0x0FE04000;   // IOAPIC PT (PD idx for 0xFEC00000)
+            const L_SCRATCH_IO: usize = 0x0FE05000; // IOAPIC backing
+            // LAPIC 0xFEE00000 and IOAPIC 0xFEC00000 both live in PDPT idx 3 ([3G,4G)); they differ
+            // in PD index by 1 (0x1F7 vs 0x1F6). One PD page holds both PT pointers.
+            let base_l = 0xFEE00000u64;
+            let base_i = 0xFEC00000u64;
+            let pdpt_i = ((base_l >> 30) & 0x1ff) as usize;
+            let pd_l = ((base_l >> 21) & 0x1ff) as usize;
+            let pd_i = ((base_i >> 21) & 0x1ff) as usize;
             wr(rgn_va + EPT_PDPT + pdpt_i*8, (rgn_pa + L_PD as u64) | EPT_R | EPT_W | EPT_X);
-            wr(rgn_va + L_PD + pd_i*8, (rgn_pa + L_PT as u64) | EPT_R | EPT_W | EPT_X);
-            // REAL LAPIC device model: map the LAPIC 2MiB window to a backing page with EPT
-            // READ-ONLY. A guest WRITE now raises an EPT violation (reason 48) which our
-            // userspace device model services (decode the MOV, update the real register file),
-            // exactly like bhyve's vlapic. Reads stay mapped so the guest reads the live regs.
-            // (Writes are replayed by us; reads hit the backing page we keep updated.)
-            let lapic_pte = (rgn_pa + L_SCRATCH as u64) | 0u64; // DIAG: APIC MMIO fully trapped (reads+writes)
-            for k in 0..512usize {
-                wr(rgn_va + L_PT + k*8, lapic_pte);
-            }
-            // Seed LAPIC registers in the scratch page (little-endian u32 at reg offset):
-            //  ID@0x20=0, VERSION@0x30=0x00170014 (v1.7, 4 LVT), SVR@0xF0=0x1FF (enabled,
-            //  spurious vec 0xFF), TPR@0x80=0. The guest writes LVT timer@0x320,
-            //  initial-count@0x380, divide@0x3E0; we read those back to know the vector.
+            wr(rgn_va + L_PD + pd_l*8, (rgn_pa + L_PT as u64) | EPT_R | EPT_W | EPT_X);
+            wr(rgn_va + L_PD + pd_i*8, (rgn_pa + L_PT_IO as u64) | EPT_R | EPT_W | EPT_X);
+            // REAL LAPIC / IOAPIC device model. 1:1 physical backing pages the guest reads; writes
+            // are serviced by our userspace model (see reason 48). Start RW so APIC init reads work;
+            // the timer path injects interrupts on real TSC deadlines.
+            let lapic_pte = (rgn_pa + L_SCRATCH as u64) | EPT_R | EPT_W | EPT_X;
+            for k in 0..512usize { wr(rgn_va + L_PT + k*8, lapic_pte); }
+            let ioapic_pte = (rgn_pa + L_SCRATCH_IO as u64) | EPT_R | EPT_W | EPT_X;
+            for k in 0..512usize { wr(rgn_va + L_PT_IO + k*8, ioapic_pte); }
+            // Seed LAPIC registers: ID@0x20=0, VERSION@0x30=0x00170014, SVR@0xF0=0x1FF,
+            // current-count@0x390. LVT timer@0x320, init-count@0x380, divide@0x3E0 are guest-written.
             let sb = rgn_va + L_SCRATCH;
             let seed = |off: usize, v: u32| unsafe { core::ptr::write_volatile((sb + off) as *mut u32, v) };
             seed(0x20, 0);           // APIC ID 0
             seed(0x30, 0x00170014);  // version
-            seed(0xF0, 0x1FF);       // SVR: APIC enabled, spurious 0xFF
+            seed(0xF0, 0x1FF);       // SVR: enabled, spurious 0xFF
             seed(0x390, 1);          // current count (nonzero so guest sees it running)
+            // Seed IOAPIC: ID@0x00=0, VER@0x01=0x11 (v1.1, 24 pins), arbitration@0x02=0.
+            let sbi = rgn_va + L_SCRATCH_IO;
+            unsafe { core::ptr::write_volatile((sbi+0x00) as *mut u32, 0); }
+            unsafe { core::ptr::write_volatile((sbi+0x10) as *mut u32, 0x0017_0011); }
             let _ = pm_i;
         }
         // Guest page tables live in the same region and are addressed by GPA =
