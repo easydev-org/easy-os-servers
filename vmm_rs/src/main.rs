@@ -180,6 +180,16 @@ pub extern "C" fn _start() -> ! {
             for k in 0..512usize {
                 wr(rgn_va + L_PT + k*8, (rgn_pa + L_SCRATCH as u64) | EPT_R | EPT_W | EPT_X);
             }
+            // Seed LAPIC registers in the scratch page (little-endian u32 at reg offset):
+            //  ID@0x20=0, VERSION@0x30=0x00170014 (v1.7, 4 LVT), SVR@0xF0=0x1FF (enabled,
+            //  spurious vec 0xFF), TPR@0x80=0. The guest writes LVT timer@0x320,
+            //  initial-count@0x380, divide@0x3E0; we read those back to know the vector.
+            let sb = rgn_va + L_SCRATCH;
+            let seed = |off: usize, v: u32| unsafe { core::ptr::write_volatile((sb + off) as *mut u32, v) };
+            seed(0x20, 0);           // APIC ID 0
+            seed(0x30, 0x00170014);  // version
+            seed(0xF0, 0x1FF);       // SVR: APIC enabled, spurious 0xFF
+            seed(0x390, 1);          // current count (nonzero so guest sees it running)
             let _ = pm_i;
         }
         // Guest page tables live in the same region and are addressed by GPA =
@@ -260,7 +270,7 @@ pub extern "C" fn _start() -> ! {
 
     let mut ok = true;
     ok &= e::vcpu_vmwrite(slot, CTL_PIN, pin as u64);
-    ok &= e::vcpu_vmwrite(slot, 0x482e, 0x40000); // preempt timer -> periodic tick
+    ok &= e::vcpu_vmwrite(slot, 0x482e, 0x2000); // preempt timer -> periodic tick
     ok &= e::vcpu_vmwrite(slot, CTL_PRIMARY, pri as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_SECONDARY, sec as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_EXIT, exi as u64);
@@ -380,10 +390,6 @@ pub extern "C" fn _start() -> ! {
     // Trap RTC/CMOS ports so we can emulate a stable time (no real RTC in the guest).
     e::vcpu_trapio(slot, 0x70, true);
     e::vcpu_trapio(slot, 0x71, true);
-    e::vcpu_trapio(slot, 0x40, true);
-    e::vcpu_trapio(slot, 0x41, true);
-    e::vcpu_trapio(slot, 0x42, true);
-    e::vcpu_trapio(slot, 0x43, true);
 
     // ---- Exit-dispatch loop: ALL policy lives here (NOVA-style). The kernel only
     // entered the guest, captured GPRs + exit reason + qual, and returned. We read
@@ -396,6 +402,7 @@ pub extern "C" fn _start() -> ! {
     let mut rtc_index = 0u8;
     let mut io_log = 0u32;
     let mut tick_cnt = 0u32;
+    let mut tsd_wr = 0u32;
     let mut cpuid_log = 0u32;
     let mut cnt_a = 0u32; let mut cnt_1f = 0u32; let mut cnt_20 = 0u32; let mut cnt_30 = 0u32; let mut cnt_48 = 0u32; let mut cnt_12 = 0u32; let mut cnt_oth = 0u32;
     let mut exit_idx = 0usize;
@@ -490,6 +497,14 @@ pub extern "C" fn _start() -> ! {
                 // detect_extended_topology() terminates instead of looping on our values.
                 if leaf == 0xb || leaf == 0x1f || leaf == 0x21 { a=0; b=0; c=0; d=0; }
                 if leaf == 0xd { a=0; b=0; c=0; d=0; } // no XSAVE state enumeration
+                // Leaf 0x80000001 EDX bit27 = RDTSCP. Nested VMX here does not permit the
+                // RDTSCP instruction; the delay_tsc alternative patches rdtsc->rdtscp when
+                // the feature is advertised -> #UD. Mask it so plain rdtsc is used.
+                if leaf == 0x80000001 { d &= !(1u32 << 27); }
+                // Leaf 0x80000008 ECX bit3 = INVLPGB (AMD). Nested VMX blocks invlpgb
+                // -> #UD in flush_tlb_kernel_range. Mask it (and bit4 RDPRU) so Linux
+                // uses the legacy INVLPG path.
+                if leaf == 0x80000008 { c &= !(1u32 << 3); c &= !(1u32 << 4); }
                 e::vcpu_setgpr(slot, RAX, a as u64);
                 e::vcpu_setgpr(slot, RBX, b as u64);
                 e::vcpu_setgpr(slot, RCX, c as u64);
@@ -513,6 +528,8 @@ pub extern "C" fn _start() -> ! {
                 e::vcpu_vmwrite(slot, 0x681e, rip + 2);
             }
             32 => {
+                let msrw = e::vcpu_getgpr(slot, RCX) as u32;
+                if msrw == 0x6e0 { tsd_wr += 1; }
                 // WRMSR: index=ECX, value=EAX:EDX. EFER -> VMCS guest EFER (keep LMA);
                 // GS/FS/KERNEL_GS base -> VMCS guest fields; others emulated (no host write).
                 let msr = e::vcpu_getgpr(slot, RCX) as u32;
@@ -778,11 +795,28 @@ pub extern "C" fn _start() -> ! {
                 // Periodic timer tick (vector 0x20) so jiffies advances for
                 // time-based waits. Catch-all IDT gate makes a mis-vector harmless.
                 cnt_oth += 1;
-                if cnt_oth > 2000 && tick_cnt < 20 { tick_cnt += 1; let rp = e::vcpu_vmread(slot, 0x681e); let rv = e::vcpu_getgpr(slot, 0); e::log(0xCB08u64 | (((rv>>20)&0xffff) << 16)); e::log(0xCB00u64 | ((rp & 0xffff) << 16)); e::log(0xCB01u64 | (((rp>>16)&0xffff)<<16)); e::log(0xCB02u64 | (((rp>>32)&0xffff)<<16)); e::log(0xCB03u64 | (((rp>>48)&0xffff)<<16)); }
-                if (e::vcpu_vmread(slot, 0x6820) & 0x200) != 0 {
-                    e::vcpu_vmwrite(slot, 0x4016, 0x8000_0020);
+                cnt_oth += 1;
+                // LAPIC timer tick: inject the guest's LOCAL_TIMER_VECTOR (0xEC) so the
+                // clockevent/jiffies advance. Read the guest-set LVT timer to see if it
+                // is enabled/periodic; inject only when the guest has IF set.
+                let lvt = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x320) as *const u32) };
+                let armed = (lvt & (1 << 16)) != 0 || (lvt & (1 << 17)) != 0;
+                if cnt_oth==3000 { e::log(0xCB50u64 | (((tsd_wr as u64)&0xffff) << 16)); let l2 = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x320) as *const u32) }; e::log(0xCB51u64 | (((l2 as u64)&0xffff) << 16)); e::log(0xCB52u64 | ((((l2 as u64)>>16)&0xffff) << 16)); e::log(0xCB53u64 | (((tick_cnt as u64)&0xffff) << 16)); }
+                if cnt_oth==100 || cnt_oth==2000 || cnt_oth==5000 { let t380 = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x380) as *const u32) }; e::log(0xCB40u64 | (((lvt as u64) & 0xffff) << 16)); e::log(0xCB41u64 | (((lvt as u64)>>16 & 0xffff) << 16)); e::log(0xCB42u64 | (((t380 as u64) & 0xffff) << 16)); }
+                if (cnt_oth & 0x1f) == 0 && cnt_oth < 600 { let jf = unsafe { core::ptr::read_volatile((rgn_va + 0x3a09a00usize) as *const u64) }; e::log(0xCB30u64 | ((jf & 0xffff) << 16)); e::log(0xCB31u64 | (((jf>>16)&0xffff)<<16)); e::log(0xCB32u64 | (((jf>>32)&0xffff)<<16)); }
+                if armed && (e::vcpu_vmread(slot, 0x6820) & 0x200) != 0 {
+                    e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | 0xEC);
+                    tick_cnt += 1;
                 }
-                e::vcpu_vmwrite(slot, 0x482e, 0x40000);
+                // Mark the timer as expired and set the in-service bit for 0xEC so
+                // Linux's apic_timer_interrupt does not treat it as spurious.
+                unsafe {
+                    core::ptr::write_volatile((rgn_va + 0x0FE03000 + 0x390) as *mut u32, 0);
+                    // ISR for vector 0xEC: reg 0x170, bit 12.
+                    let isr = core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x170) as *const u32);
+                    core::ptr::write_volatile((rgn_va + 0x0FE03000 + 0x170) as *mut u32, isr | (1 << 12));
+                }
+                e::vcpu_vmwrite(slot, 0x482e, 0x2000);
             }
             1 => {
                 // External interrupt exit: no emulated PIC delivered it; ignore and resume
