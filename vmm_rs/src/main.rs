@@ -910,20 +910,23 @@ pub extern "C" fn _start() -> ! {
             let rd = |off: usize| -> u32 { unsafe { core::ptr::read_volatile((rgn_va + lapic_off + off) as *const u32) } };
             let wr = |off: usize, v: u32| { unsafe { core::ptr::write_volatile((rgn_va + lapic_off + off) as *mut u32, v) } };
             let init = rd(0x380);
-            let lvt = rd(0x320);
             if init != lapic_init_seen { lapic_init_seen = init; lapic_base_tsc = read_tsc(); }
             if init != 0 {
                 let now = read_tsc();
                 let elapsed = (now.wrapping_sub(lapic_base_tsc) as u128 * lapic_bus_hz as u128 / host_tsc_hz as u128) as u64;
                 let initv = init as u64;
-                // Free-running SAWTOOTH current count in [1, initv]. FreeBSD's lapic_calibrate_timer
-                // (clockcalib) derives the LAPIC frequency by watching 0x390 DECREASE against the
-                // timecounter. A true one-shot would sit at 0 forever once the guest first reads it
-                // late (base_tsc was set when 0x380 was written, long before calibration), so the
-                // calibration loop would never see movement and spin forever. A sawtooth always
-                // moves and is a faithful-enough device approximation for a decrementing timer.
-                let count = initv - (elapsed % initv);
-                wr(0x390, count as u32);
+                // ONE-SHOT down-counter that AUTO-REARMS at 0. FreeBSD's clockcalib reads
+                // cb_lapic_getcount() = ~current_count and waits until it increases monotonically
+                // to a target (start + delta). count must DECREASE over the measurement window; a
+                // sawtooth that jumps back up makes ~count jump DOWN and the wait never completes.
+                // We keep count decreasing from `init` and, whenever it would reach 0, restart a
+                // fresh full countdown (base=now). With init=0xffff @1MHz that is a 65ms monotonic
+                // stretch — far longer than the ~1ms calibration window — so it always sees a clean
+                // monotonic increase and terminates. (A plain clamp-at-0 would instead stick at 0
+                // forever if base_tsc were stale, so ~count sat at 0xffffffff and couldn't advance.)
+                let count = if elapsed < initv { initv - elapsed } else { 0 };
+                if count == 0 { lapic_base_tsc = now; wr(0x390, init); }
+                else { wr(0x390, count as u32); }
             }
         }
         // Reload the VMX preemption timer before EVERY entry: it is a one-shot that fires once
