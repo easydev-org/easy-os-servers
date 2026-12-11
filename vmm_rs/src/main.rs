@@ -708,8 +708,8 @@ pub extern "C" fn _start() -> ! {
                     // needs the hardware STAR, not just the entry-load list. Writing only
                     // the list left hardware STAR=0 -> SYSRET returned to garbage selectors
                     // -> #GP -> bad kernel stack -> task stack guard page.
-                    0xc0000081 => { e::vcpu_setmsrshadow(slot, 3, val); e::msr_write(0xc0000081, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+0+8) as *mut u64, val); } } } // STAR
-                    0xc0000082 => { e::vcpu_setmsrshadow(slot, 4, val); e::msr_write(0xc0000082, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+16+8) as *mut u64, val); } } } // LSTAR
+                    0xc0000081 => { e::vcpu_setmsrshadow(slot, 3, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+0+8) as *mut u64, val); } } } // STAR
+                    0xc0000082 => { e::vcpu_setmsrshadow(slot, 4, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+16+8) as *mut u64, val); } } } // LSTAR
                     0xc0000083 => { e::vcpu_setmsrshadow(slot, 5, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+32+8) as *mut u64, val); } } } // CSTAR
                     0xc0000084 => { e::vcpu_setmsrshadow(slot, 6, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+48+8) as *mut u64, val); } } } // FMASK
                     _ => {
