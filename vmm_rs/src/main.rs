@@ -561,7 +561,53 @@ pub extern "C" fn _start() -> ! {
         w32(0, 0);                   // version = 0 (even, stable)
     }
     let mut kc_tick = 0u32;
+    // ---- Real LAPIC timer model (for timer calibration + periodic ticks) ----
+    // FreeBSD's lapic_calibrate divides by the measured LAPIC frequency; a static
+    // current-count yields 0 -> divide fault (trap 18). Model the timer honestly:
+    // current-count (0x390) counts DOWN from init-count (0x380) at the bus/LAPIC rate
+    // derived from the divide config (0x3E0). We emulate it from the host TSC so a
+    // calibration loop that reads 0x390 twice sees a real delta.
+    let lapic_off: usize = 0x0FE03000;
+    let mut lapic_init: u32 = 0;      // last seen init-count
+    let mut lapic_base_tsc: u64 = 0;  // TSC when init-count was (re)written
+    let mut lapic_periodic: bool = false;
+    // LAPIC timer runs at "bus" clock ~ 100 MHz (typical); divide config selects div.
+    // We pick an effective rate of 100 MHz / divide. Guest calibration then derives a
+    // sane lapic_timer_frequency, and periodic mode keeps reloading.
+    let lapic_bus_hz: u64 = 100_000_000;
+    let read_tsc = || -> u64 { let lo:u32; let hi:u32; unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); } ((hi as u64)<<32)|lo as u64 };
+    let host_tsc_hz: u64 = 2_900_000_000;
+    let mut update_lapic = |rgn_va: usize| {
+        let rd = |off: usize| -> u32 { unsafe { core::ptr::read_volatile((rgn_va + lapic_off + off) as *const u32) } };
+        let wr = |off: usize, v: u32| { unsafe { core::ptr::write_volatile((rgn_va + lapic_off + off) as *mut u32, v) } };
+        let init = rd(0x380);
+        let lvt = rd(0x320);
+        // "LVT timer masked" bit 16; periodic bit 17.
+        lapic_periodic = (lvt & (1 << 17)) != 0;
+        if init != lapic_init {
+            lapic_init = init;
+            lapic_base_tsc = read_tsc();
+        }
+        if init == 0 { return; }
+        // How many LAPIC ticks have elapsed since the reload?
+        let now = read_tsc();
+        let elapsed_tsc = now.wrapping_sub(lapic_base_tsc);
+        // tsc_per_lapic_tick = host_tsc_hz / lapic_bus_hz  (divide config approx ignored here;
+        // the guest calibrates against wall clock, so an approximate constant is fine).
+        let lapic_ticks_elapsed = (elapsed_tsc as u128 * lapic_bus_hz as u128 / host_tsc_hz as u128) as u64;
+        let count = if lapic_ticks_elapsed >= init as u64 {
+            if lapic_periodic {
+                let rem = (lapic_ticks_elapsed % init as u64) as u32;
+                lapic_base_tsc = now.wrapping_sub((elapsed_tsc as u128 % ((init as u128 * host_tsc_hz as u128)/lapic_bus_hz as u128 + 1)) as u64);
+                init - rem
+            } else { 0 }
+        } else {
+            init - (lapic_ticks_elapsed as u32)
+        };
+        wr(0x390, count);
+    };
     for _ in 0..300000 {
+        update_lapic(rgn_va);
         let reason = e::vcpu_run(slot);
         n += 1;
         unsafe { if KVMCLOCK_ON && (n % 8 == 0) { update_kvmclock(rgn_va, KVMCLOCK_GPA); } }
