@@ -726,8 +726,8 @@ pub extern "C" fn _start() -> ! {
                 // the guest the AUTHORITATIVE ~2.9 GHz TSC frequency so it does not have to
                 // calibrate against an emulated timer (FreeBSD measured "TSC-low 110 MHz" and
                 // then panicked "No usable event timer found"). Nominal crystal 29 MHz x100 = 2.9G.
-                if leaf == 0x15 { a = 1; b = 100; c = 29_000_000; d = 0; } // 29MHz * 100/1 = 2.9GHz
-                if leaf == 0x16 { a = 2900; b = 2900; c = 100; d = 0; }      // base/max 2900 MHz
+                if leaf == 0x15 { e::log(0xDBC0u64); a = 1; b = 100; c = 29_000_000; d = 0; } // 29MHz * 100/1 = 2.9GHz
+                if leaf == 0x16 { e::log(0xDBC1u64); a = 2900; b = 2900; c = 100; d = 0; }      // base/max 2900 MHz
                 // Leaf 0x80000001 EDX bit27 = RDTSCP. Nested VMX here does not permit the
                 // RDTSCP instruction; the delay_tsc alternative patches rdtsc->rdtscp when
                 // the feature is advertised -> #UD. Mask it so plain rdtsc is used.
