@@ -1122,11 +1122,11 @@ pub extern "C" fn _start() -> ! {
                     let vec = (lvt & 0xff) as u64;
                     let wake = if vec >= 0x20 && vec < 0xff { vec } else { 0x20 };
                     let dl = unsafe { TSC_DEADLINE };
-                    if n > 12000 && dl != 0 && now.wrapping_sub(dl) < (1u64 << 63) {
+                    if dl != 0 && now.wrapping_sub(dl) < (1u64 << 63) {
                         // Real TSC-deadline expired: deliver the LVT vector.
                         e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | wake);
                         unsafe { TSC_DEADLINE = 0; }
-                    } else if n > 12000 && (n % 128) == 0 {
+                    } else if n > 2000 && (n % 128) == 0 && e::vcpu_vmread(slot, 0x6818) != 0 {
                         // Deadlock-breaker: a guest stuck in a rdtsc busy-wait (delay_tsc) never
                         // re-arms its timer, so a pure one-shot model starves it. Deliver a periodic
                         // tick so its scheduler/timekeeping advances and it leaves the spin.
