@@ -1034,13 +1034,13 @@ pub extern "C" fn _start() -> ! {
                 // and the /init banner stay stuck. Deliver IRQ0 (timer, vec 0x20) and IRQ4
                 // (COM1 TX, vec 0x24) once user mode is observed.
                 {
-                    let cs = e::vcpu_vmread(slot, 0x0802) & 0xffff;
-                    if (cs & 3) == 3 {
-                        if cnt_oth % 16 == 0 {
-                            e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | 0x20);
-                        } else if cnt_oth % 16 == 8 {
-                            e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | 0x24);
-                        }
+                    // With kvmclock keeping time, the guest boots well past hung_task. It now
+                    // needs real timer IRQs for RCU/initcalls. Inject IRQ0 once we are deep into
+                    // boot (n past the decompressor + early arch setup, IDT installed) — both in
+                    // kernel and user context. Gentle cadence (#32) so we don't flood.
+                    let _cs = e::vcpu_vmread(slot, 0x0802) & 0xffff;
+                    if n > 15000 && (cnt_oth % 32) == 0 {
+                        e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | 0x20);
                     }
                 }
                 {
