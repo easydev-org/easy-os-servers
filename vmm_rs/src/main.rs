@@ -283,7 +283,7 @@ pub extern "C" fn _start() -> ! {
 
     // Execution controls WITHOUT EPT (nested KVM shadow-pages). HLT exiting +
     // ext-int exiting, 64-bit host & guest.
-    let mut pri = ctl((1 << 31) | (1 << 7), pri_msr); // 2nd + HLT (no IO bitmaps)
+    let mut pri = ctl((1 << 31) | (1 << 7) | (1 << 24), pri_msr); // 2nd + HLT + USE_IO_BITMAPS
     let sec = ctl((1 << 1) | (1 << 7), sec_msr);        // enable EPT + unrestricted guest (32-bit prot, PG=0)
     let sec = (sec | must_be_set(sec_msr)) & may_be_set(sec_msr);
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
@@ -447,11 +447,6 @@ pub extern "C" fn _start() -> ! {
     e::log(0xDE01); // VM-entry point reached (guest about to run)
     // Linux boot protocol: ESI must point at boot_params (zero page) at entry.
     e::vcpu_setesi(slot, 0x90000); // rsi = boot_params (Linux boot protocol)
-    // Trap COM1 data port so guest serial writes (kernel + userspace banner) are
-    // emitted directly by us. KVM's default forward only covers the boot console;
-    // userspace tty writes can sit in a tty flip-buffer waiting on a timer that we
-    // don't deliver, so the banner would never appear otherwise.
-    e::vcpu_trapio(slot, 0x3f8, true);
     // Trap RTC/CMOS ports so we can emulate a stable time (no real RTC in the guest).
     e::vcpu_trapio(slot, 0x70, true);
     e::vcpu_trapio(slot, 0x71, true);
