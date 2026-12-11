@@ -102,6 +102,189 @@ static mut KVMCLOCK_ON: bool = false;
 static mut PVH_MODE: bool = false;
 static mut TSC_DEADLINE: u64 = 0;
 static mut MSR_LIST_PA: u64 = 0;
+// ---- Minimal virtio-mmio block device (for a rootfs disk) ----
+// State: MMIO GPA base, disk region VA/len, feature/status, and the negotiated queue
+// descriptor/avail/used GPAs. We service reads to the MMIO window ourselves (the window is
+// left UNMAPPED in EPT -> every access is a reason-48 exit we decode).
+static mut VIRT_BASE: u64 = 0;         // MMIO GPA base (e.g. 0x0A000000)
+static mut DISK_VA: usize = 0;         // host VA of the disk backing region
+static mut DISK_SECTORS: u64 = 0;      // capacity in 512-byte sectors
+static mut VIRT_DEVFEAT: u64 = 0;      // negotiated device features (low 32 bits used)
+static mut VIRT_STATUS: u32 = 0;
+static mut VIRT_QNUM_MAX: u32 = 0;
+static mut VIRT_QDESC: u64 = 0;        // guest physical addr of descriptor table
+static mut VIRT_QAVAIL: u64 = 0;       // guest physical addr of avail ring
+static mut VIRT_QUED: u64 = 0;         // guest physical addr of used ring
+static mut VIRT_QREADY: u32 = 0;
+static mut VIRT_LAST_AVAIL: u16 = 0;   // last consumed avail idx
+static mut DISK_PA: u64 = 0;           // phys base of the disk region (for EPT mapping)
+
+/// Handle a virtio-mmio register access at offset `off` within the MMIO page. `is_write` +
+/// `size`/`val` for writes. Returns the value for reads. Mirrors the virtio-mmio v2 spec.
+unsafe fn virtio_mmio_access(rgn_va: usize, off: u64, is_write: bool, size: usize, val: u64) -> u64 {
+    let mut rdval = 0u64;
+    match off {
+        0x000 => { // MagicValue "virt"
+            rdval = 0x74726976; // 'v','i','r','t'
+        }
+        0x004 => { rdval = 2; } // Version = 2 (modern)
+        0x008 => { rdval = 2; } // DeviceID = 2 (block)
+        0x00c => { rdval = 0x45415359; } // VendorID "EASY"
+        0x010 => { rdval = VIRT_DEVFEAT; } // DeviceFeatures
+        0x014 => {
+            if is_write { if (val & 1) == 0 { VIRT_DEVFEAT = 0; } } // FEATURES_SEL
+        }
+        0x020 => { // DriverFeatures (low)
+            if is_write { /* accept any */ }
+        }
+        0x024 => { if is_write { /* sel */ } }
+        0x030 => { if is_write { VIRT_QNUM_MAX = val as u32; } else { rdval = VIRT_QNUM_MAX as u64; } } // QueueNumMax/QueueNum
+        0x038 => { if is_write { VIRT_QREADY = (val & 1) as u32; } } // QueueReady
+        0x044 => { rdval = 0; } // QueueNotify not readable
+        0x050 => { if is_write { VIRT_STATUS = val as u32; } else { rdval = VIRT_STATUS as u64; } } // Status
+        0x060 => { rdval = 1; } // InterruptStatus
+        0x064 => { if is_write {} } // InterruptACK
+        0x070 => { rdval = VIRT_STATUS as u64; } // Status (high)
+        0x080 => { if is_write { VIRT_QDESC = val; } else { rdval = VIRT_QDESC; } } // QueueDescLow
+        0x084 => { if is_write { VIRT_QDESC = (VIRT_QDESC & 0xffff_ffff) | (val<<32); } } // QueueDescHigh
+        0x090 => { if is_write { VIRT_QAVAIL = val; } else { rdval = VIRT_QAVAIL; } }
+        0x094 => { if is_write { VIRT_QAVAIL = (VIRT_QAVAIL & 0xffff_ffff) | (val<<32); } }
+        0x0a0 => { if is_write { VIRT_QUED = val; } else { rdval = VIRT_QUED; } }
+        0x0a4 => { if is_write { VIRT_QUED = (VIRT_QUED & 0xffff_ffff) | (val<<32); } }
+        0x100 => { rdval = (DISK_SECTORS >= 1) as u64; } // Config: capacity low (sectors)
+        0x104 => { rdval = (DISK_SECTORS >> 32) & 0xffff_ffff; }
+        0x044 => { // QueueNotify write -> kick processing
+            if is_write { virtio_process_queue(rgn_va); }
+        }
+        _ => { if is_write { } else { rdval = 0; } }
+    }
+    // QueueNotify special-case (0x044) handled above via duplicate arm ordering; ensure process:
+    if off == 0x044 && is_write { virtio_process_queue(rgn_va); }
+    rdval
+}
+
+/// Decode a simple `mov`/`movzx` access to an absolute MMIO address and perform it, then advance
+/// RIP. Handles the forms Linux's virtio-mmio driver uses: MOV r8/16/32/64 <-> moffs/mem, plus
+/// imm->mem. We re-read the instruction bytes from guest memory at RIP.
+unsafe fn handle_mmio_mov(rgn_va: usize, slot: usize, cr3: u64, rip: u64, gpa: u64) -> bool {
+    let ipa = gva_to_gpa(rgn_va, cr3, rip);
+    if ipa == u64::MAX { return false; }
+    let base = rgn_va + (ipa as usize & 0x0fff_ffff);
+    let b0 = core::ptr::read_volatile(base as *const u8);
+    let b1 = core::ptr::read_volatile((base+1) as *const u8);
+    // Determine operand size + direction from common opcodes:
+    //  88/r  mov r8, r/m8    8a/r  mov r/m8, r8
+    //  89/r  mov r32/64, r/m  8b/r  mov r/m, r32/64
+    //  c6/r  mov r/m8, imm8   c7/r  mov r/m32, imm32
+    //  a2/a3 mov moffs, al/eax   a0/a1 mov al/eax, moffs
+    let (is_write, size, reg_field, is_imm) = match b0 {
+        0x88 => (true, 1usize, (b1>>3)&7, false),
+        0x8a => (false, 1usize, (b1>>3)&7, false),
+        0x89 => (true, if b1>=0x00 { 4usize } else {4}, (b1>>3)&7, false),
+        0x8b => (false, 4usize, (b1>>3)&7, false),
+        0xc6 => (true, 1usize, 0u8, true),
+        0xc7 => (true, 4usize, 0u8, true),
+        0xa0 => (false, 1usize, 0u8, false), // mov al, moffs (imm addr)
+        0xa1 => (false, 4usize, 0u8, false),
+        0xa2 => (true, 1usize, 0u8, false),
+        0xa3 => (true, 4usize, 0u8, false),
+        _ => return false,
+    };
+    // REX.W present? (0x48 prefix). We only look at the simple non-REX path here; Linux uses
+    // 32-bit MMIO accesses for virtio-mmio, so size=4 is the common case.
+    let off = gpa - VIRT_BASE;
+    if is_write {
+        let v = if is_imm {
+            if size == 1 { b1 as u64 } else { gread(rgn_va, rip+2, 4) }
+        } else {
+            e::vcpu_getgpr(slot, reg_field as u64) & (if size==1 {0xff} else {0xffff_ffff})
+        };
+        virtio_mmio_access(rgn_va, off, true, size, v);
+        let ilen = if is_imm { 2 + if size==1 {1} else {4} } else { 2 };
+        e::vcpu_vmwrite(slot, 0x681e, rip + ilen);
+    } else {
+        let v = virtio_mmio_access(rgn_va, off, false, size, 0);
+        if size == 1 { let old = e::vcpu_getgpr(slot, reg_field as u64) & !0xffu64; e::vcpu_setgpr(slot, reg_field as u64, old | (v & 0xff)); }
+        else { e::vcpu_setgpr(slot, reg_field as u64, v & 0xffff_ffff); }
+        let ilen = 2;
+        e::vcpu_vmwrite(slot, 0x681e, rip + ilen);
+    }
+    true
+}
+
+
+/// Read `n` bytes from guest physical `gpa` via the EPT identity region buffer.
+unsafe fn gread(rgn_va: usize, gpa: u64, n: usize) -> u64 {
+    let mut v = 0u64;
+    for i in 0..n { v |= (core::ptr::read_volatile((rgn_va + ((gpa as usize) & 0x0fff_ffff) + i) as *const u8) as u64) << (i*8); }
+    v
+}
+unsafe fn gwrite(rgn_va: usize, gpa: u64, n: usize, val: u64) {
+    for i in 0..n { core::ptr::write_volatile((rgn_va + ((gpa as usize) & 0x0fff_ffff) + i) as *mut u8, ((val >> (i*8)) & 0xff) as u8); }
+}
+
+/// Process the virtqueue: for each newly-available descriptor chain, assume the first buffer is
+/// a 16-byte virtio_blk_req header (type@0, sector@8), the second is the data buffer, the third
+/// is a 1-byte status. Servicing READ and WRITE is enough to mount a rootfs.
+unsafe fn virtio_process_queue(rgn_va: usize) {
+    if VIRT_QREADY == 0 || VIRT_QDESC == 0 { return; }
+    let avail = VIRT_QAVAIL;
+    let avail_idx = gread(rgn_va, avail + 2, 2) as u16; // avail->idx at offset 2
+    while VIRT_LAST_AVAIL != avail_idx {
+        let slot = (VIRT_LAST_AVAIL as u64) % (VIRT_QNUM_MAX as u64);
+        // avail->ring[slot] at offset 4 + slot*2
+        let head = gread(rgn_va, avail + 4 + slot*2, 2) as u16;
+        // Walk descriptor chain.
+        let mut d = head as u64;
+        let mut hdr: u64 = 0; let mut datap: u64 = 0; let mut datal: u32 = 0; let mut statusp: u64 = 0;
+        let mut idx = 0u32;
+        let mut total_read = 0u32;
+        loop {
+            let de = VIRT_QDESC + d*16;
+            let addr = gread(rgn_va, de, 8);
+            let len  = gread(rgn_va, de+8, 4) as u32;
+            let flags= gread(rgn_va, de+12, 2) as u16;
+            let next = gread(rgn_va, de+14, 2) as u16;
+            let is_write = (flags & 2) != 0;
+            if idx == 0 { hdr = addr; }
+            else if !is_write && datap == 0 { datap = addr; datal = len; }
+            else if is_write { statusp = addr; }
+            total_read += len;
+            if flags & 1 == 0 { break; } // no NEXT
+            d = next as u64; idx += 1;
+        }
+        // Parse the block request header at `hdr`.
+        let req_type = gread(rgn_va, hdr, 4) as u32;
+        let sector   = gread(rgn_va, hdr+8, 8);
+        const VIRTIO_BLK_T_IN: u32 = 0;   // read from disk
+        const VIRTIO_BLK_T_OUT: u32 = 1;  // write to disk
+        if req_type == VIRTIO_BLK_T_IN {
+            let src = DISK_VA + (sector as usize)*512;
+            let n = (datal as usize).min((total_read.saturating_sub(16+1)) as usize);
+            for i in 0..n {
+                let b = core::ptr::read_volatile((src + i) as *const u8);
+                core::ptr::write_volatile((rgn_va + ((datap as usize) & 0x0fff_ffff) + i) as *mut u8, b);
+            }
+        } else if req_type == VIRTIO_BLK_T_OUT {
+            let dst = DISK_VA + (sector as usize)*512;
+            let n = datal as usize;
+            for i in 0..n {
+                let b = core::ptr::read_volatile((rgn_va + ((datap as usize) & 0x0fff_ffff) + i) as *const u8);
+                core::ptr::write_volatile((dst + i) as *mut u8, b);
+            }
+        }
+        // Write status = 0 (OK).
+        if statusp != 0 { core::ptr::write_volatile((rgn_va + ((statusp as usize) & 0x0fff_ffff)) as *mut u8, 0); }
+        // Publish to used ring: used->idx@2, used->ring[slot] = {id:u32, len:u32} at 4+slot*8.
+        let used = VIRT_QUED;
+        let used_slot = (gread(rgn_va, used+2, 2) as u16) as u64;
+        gwrite(rgn_va, used + 4 + (used_slot % VIRT_QNUM_MAX as u64)*8, 4, head as u64);
+        gwrite(rgn_va, used + 4 + (used_slot % VIRT_QNUM_MAX as u64)*8 + 4, 4, (req_type == VIRTIO_BLK_T_IN) as u64 * total_read as u64);
+        gwrite(rgn_va, used + 2, 2, used_slot.wrapping_add(1) as u64);
+        VIRT_LAST_AVAIL = VIRT_LAST_AVAIL.wrapping_add(1);
+    }
+}
+
 fn must_be_set(v: u64) -> u32 { v as u32 }
 fn may_be_set(v: u64) -> u32 { (v >> 32) as u32 }
 fn ctl(desired: u32, msr: u64) -> u32 { (desired | must_be_set(msr)) & may_be_set(msr) }
@@ -142,6 +325,25 @@ pub extern "C" fn _start() -> ! {
     };
     let rgn_pa = e::region_phys(rgn_slot);
     if rgn_pa == 0 || rgn_pa == u64::MAX { e::log(FAIL | (2 << 16)); e::exit(1); }
+    // ---- virtio-mmio block device init ----
+    // The kernel stashed the MMIO base @0x20 and disk capacity (512B sectors) @0x28 in the RAM
+    // region, and granted the raw disk image as the 2nd SharedRegion cap (RAM is the 1st).
+    unsafe {
+        let vb = core::ptr::read_volatile((rgn_va + 0x20usize) as *const u64);
+        let sec = core::ptr::read_volatile((rgn_va + 0x28usize) as *const u64);
+        if vb != 0 && sec != 0 {
+            VIRT_BASE = vb;
+            DISK_SECTORS = sec;
+            if let Some(dslot) = e::find_cap_nth(e::CAP_REGION, 1) {
+                if let Some(dva) = e::region_map(dslot) { DISK_VA = dva; }
+                DISK_PA = e::region_phys(dslot);
+            }
+            e::log(0xDEA0u64 | ((vb & 0xffff) << 16));
+            e::log(0xDEA1u64 | (((vb>>16) & 0xffff) << 16));
+            e::log(0xDEA2u64 | ((sec & 0xffff) << 16));
+            e::log(0xDEA3u64 | (((DISK_VA as u64) & 0xffff) << 16));
+        }
+    }
 
 
     // Fixed-offset layout within the region.
@@ -1251,6 +1453,13 @@ pub extern "C" fn _start() -> ! {
                         e::log(0xDB42u64|(((b>>32)&0xffff)<<16)); e::log(0xDB43u64|(((b>>48)&0xffff)<<16));
                         
                     }
+                }
+                // virtio-mmio block device: the MMIO window is left UNMAPPED in EPT, so every
+                // access lands here. Decode the MOV and service the register model.
+                let cr3v = e::vcpu_vmread(slot, 0x6802);
+                let vb = unsafe { VIRT_BASE };
+                if vb != 0 && gpa >= vb && gpa < vb + 0x1000 {
+                    if unsafe { handle_mmio_mov(rgn_va, slot, cr3v, erip, gpa) } { continue; }
                 }
                 let q = e::vcpu_vmread(slot, 0x6400);
                 e::log(0xA000u64 | ((gpa & 0xffff) << 16)); e::log(0xA001 | (((gpa>>16)&0xffff)<<16)); e::log(0xA002 | (((gpa>>32)&0xffff)<<16));
