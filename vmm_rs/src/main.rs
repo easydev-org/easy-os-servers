@@ -260,6 +260,12 @@ pub extern "C" fn _start() -> ! {
     let exit_msr = e::vcpu_capmsr(slot, 0x48F);
     let entry_msr = e::vcpu_capmsr(slot, 0x490);
     let sec_msr = e::vcpu_capmsr(slot, 0x48b);
+    // Probe: are MSR-load/store list controls available? entry ctl bit13 (load MSRs),
+    // exit ctl bit13 (save MSRs), bit14 (load MSRs). must-low bits and may-high bits.
+    e::log(0x0D00u64 | (((entry_msr & 0xffff) & 0xffff) << 16));
+    e::log(0x0D01u64 | ((((entry_msr>>32) & 0xffff)) << 16));
+    e::log(0x0D02u64 | ((exit_msr & 0xffff) << 16));
+    e::log(0x0D03u64 | (((exit_msr>>32) & 0xffff) << 16));
 
     // Execution controls WITHOUT EPT (nested KVM shadow-pages). HLT exiting +
     // ext-int exiting, 64-bit host & guest.
