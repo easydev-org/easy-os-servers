@@ -910,6 +910,19 @@ pub extern "C" fn _start() -> ! {
                 // do NOT break: continue the loop so the injected interrupt is delivered
             }
             2 => { // triple fault
+                // DIAG: dump the globals pmap_bootstrap uses to size the kernel map.
+                // VA->phys = VA - 0xffffffff80000000 (KERNBASE). Read via the EPT region.
+                let rdp = |va: u64| -> u64 {
+                    let ph = va.wrapping_sub(0xffff_ffff_8000_0000) as usize;
+                    unsafe { core::ptr::read_volatile((rgn_va + (ph & 0x0fff_ffff)) as *const u64) }
+                };
+                let g568 = rdp(0xffff_ffff_8108_8568); // likely kernend / virtual_end base
+                let g570 = rdp(0xffff_ffff_8108_8570);
+                let g590 = rdp(0xffff_ffff_8108_8590); // virtual_end (computed)
+                for (tag, v) in [(0xD040u64,g568),(0xD041u64,g570),(0xD042u64,g590)] {
+                    e::log(tag|((v&0xffff)<<16)); e::log(tag+1|(((v>>16)&0xffff)<<16));
+                    e::log(tag+2|(((v>>32)&0xffff)<<16)); e::log(tag+3|(((v>>48)&0xffff)<<16));
+                }
                 let cr3 = e::vcpu_vmread(slot, 0x6802);
                 let cr0 = e::vcpu_vmread(slot, 0x6800);
                 let rip = e::vcpu_vmread(slot, 0x681e);
