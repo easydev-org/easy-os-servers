@@ -377,19 +377,49 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, 0x4810, 0xFFFF); // GUEST_GDTR_LIMIT (must be >=7 for 64-bit)
     ok &= e::vcpu_vmwrite(slot, 0x6818, 0); // IDTR base
     ok &= e::vcpu_vmwrite(slot, 0x4812, 0xFFFF); // GUEST_IDTR_LIMIT
-    // Guest RIP = GPA 0x8000 (identity via guest PT + EPT).
-    ok &= e::vcpu_vmwrite(slot, GUEST_RIP, 0x3f26440u64); // LOW phys startup_64
+    // End-to-end VT-x capability self-test (independent of Linux): a tiny 64-bit
+    // guest that writes 'M' to COM1 (PIO), executes CPUID (forces a VM-exit we
+    // handle), then HLT. Proves VM-entry + guest MMIO/PIO + VM-exit + VMRESUME.
+    const MECH_TEST: bool = true;
+    if MECH_TEST {
+        // guest code at G_CODE (rgn GPA 0x8000):
+        //   mov dx,0x3f8 ; mov al,'M' ; out dx,al      ; serial 'M'
+        //   mov eax,1 ; xor ecx,ecx ; cpuid             ; -> VM-exit reason 10
+        //   mov dx,0x3f8 ; mov al,'D' ; out dx,al       ; serial 'D' (after resume)
+        //   hlt                                          ; -> VM-exit reason 12
+        let g: [u8; 24] = [
+            0x66,0xBA,0xF8,0x03,       // mov dx,0x3f8
+            0xB0,0x4D,                 // mov al,'M'
+            0xEE,                      // out dx,al
+            0xB8,0x01,0,0,0,           // mov eax,1
+            0x31,0xC9,                 // xor ecx,ecx
+            0x0F,0xA2,                 // cpuid
+            0x66,0xBA,0xF8,0x03,       // mov dx,0x3f8
+            0xB0,0x44,                 // mov al,'D'
+            0xEE,                      // out dx,al
+            0xF4,                      // hlt
+        ];
+        for (i,b) in g.iter().enumerate() { unsafe { core::ptr::write_volatile((rgn_va + G_CODE + i) as *mut u8, *b); } }
+        ok &= e::vcpu_vmwrite(slot, GUEST_RIP, G_CODE as u64);
+    } else {
+        ok &= e::vcpu_vmwrite(slot, GUEST_RIP, 0x3f26440u64); // LOW phys startup_64
+    }
 
     if !ok {
         e::log(FAIL | (3 << 16));
         e::exit(1);
     }
     e::log(0xDE20); // all mechanism writes done from ring 3
+    e::log(0xDE01); // VM-entry point reached (guest about to run)
     // Linux boot protocol: ESI must point at boot_params (zero page) at entry.
     e::vcpu_setesi(slot, 0x90000); // rsi = boot_params (Linux boot protocol)
     // Trap RTC/CMOS ports so we can emulate a stable time (no real RTC in the guest).
     e::vcpu_trapio(slot, 0x70, true);
     e::vcpu_trapio(slot, 0x71, true);
+    e::vcpu_trapio(slot, 0x40, true);
+    e::vcpu_trapio(slot, 0x41, true);
+    e::vcpu_trapio(slot, 0x42, true);
+    e::vcpu_trapio(slot, 0x43, true);
 
     // ---- Exit-dispatch loop: ALL policy lives here (NOVA-style). The kernel only
     // entered the guest, captured GPRs + exit reason + qual, and returned. We read
@@ -400,6 +430,8 @@ pub extern "C" fn _start() -> ! {
     let mut spin_log = 0u64;
     let mut tsc_base = 0u64;
     let mut rtc_index = 0u8;
+    let mut pit_divisor: u32 = 0x10000;
+    let mut pit_latch: u8 = 0; // 0=none, else channel mode for readback
     let mut io_log = 0u32;
     let mut tick_cnt = 0u32;
     let mut tsd_wr = 0u32;
@@ -467,6 +499,7 @@ pub extern "C" fn _start() -> ! {
         match reason { 10=>{cnt_a+=1;} 31=>{cnt_1f+=1;} 32=>{cnt_20+=1;} 30=>{cnt_30+=1;} 48=>{cnt_48+=1;} 12=>{cnt_12+=1;} _=>{cnt_oth+=1;} }
         match reason {
             10 => {
+                e::log(0xDE0A); // guest executed CPUID and VM-exited back to us
                 // CPUID: leaf=EAX, subleaf=ECX (captured pre-exec). Run cpuid on the
                 // host in ring 3, write EAX/EBX/ECX/EDX back, advance RIP by 2.
                 let leaf = e::vcpu_getgpr(slot, RAX) as u32;
@@ -574,6 +607,7 @@ pub extern "C" fn _start() -> ! {
                 e::vcpu_vmwrite(slot, 0x681e, rip + ilen);
             }
             12 => { // HLT
+                e::log(0xDE02u64 | (12u64 << 16)); // VM-exit reason 12 (HLT) observed
                 e::log(0xDE90u64 | (((n as u64) & 0xffff) << 16));
                 // Dump 40 bytes AT rip (the instruction after hlt) + guest RSP/RBP
                 // to identify the halt/panic site.
@@ -715,7 +749,18 @@ pub extern "C" fn _start() -> ! {
                 let port = ((q >> 16) & 0xffff) as u16;
                 let ilen = { let l = e::vcpu_vmread(slot, 0x440c) & 0xf; if l == 0 { 1 } else { l } };
                 let rax = e::vcpu_getgpr(slot, 0);
-                if (port == 0x43 || port == 0x40) && !is_in && io_log < 20 { io_log += 1; e::log(0xCA00u64 | (((port as u64) & 0xffff) << 16)); e::log(0xCA02u64 | ((rax & 0xff) << 16)); }
+                if port == 0x43 && !is_in {
+                    // control word: select channel 0 (bits 6-7=00) and mode
+                    pit_latch = ((rax >> 6) & 0x3) as u8; // 0 = channel 0 latch cmd
+                } else if port == 0x40 && !is_in {
+                    // channel 0 divisor low/high byte (keep last 16 bits written)
+                    pit_divisor = ((pit_divisor >> 8) | (((rax & 0xff) as u32) << 8)) & 0xffff;
+                    if pit_divisor == 0 { pit_divisor = 0x10000; }
+                } else if port == 0x40 && is_in {
+                    // return a mid-range countdown so the guest sees the timer running
+                    let c = ((pit_divisor as u64) >> 1) & 0xff;
+                    let ne = (rax & !0xff) | c; e::vcpu_setgpr(slot, 0, ne);
+                }
                 if port == 0x70 && !is_in {
                     rtc_index = (rax & 0xff) as u8;
                 } else if port == 0x71 && is_in {
@@ -801,6 +846,7 @@ pub extern "C" fn _start() -> ! {
                 // is enabled/periodic; inject only when the guest has IF set.
                 let lvt = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x320) as *const u32) };
                 let armed = (lvt & (1 << 16)) != 0 || (lvt & (1 << 17)) != 0;
+                if (cnt_oth==3000 || cnt_oth==4000 || cnt_oth==6000 || cnt_oth==9000) { let rp=e::vcpu_vmread(slot,0x681e); e::log(0xCB60u64|((rp&0xffff)<<16)); e::log(0xCB61u64|(((rp>>16)&0xffff)<<16)); e::log(0xCB62u64|(((rp>>32)&0xffff)<<16)); }
                 if cnt_oth==3000 { e::log(0xCB50u64 | (((tsd_wr as u64)&0xffff) << 16)); let l2 = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x320) as *const u32) }; e::log(0xCB51u64 | (((l2 as u64)&0xffff) << 16)); e::log(0xCB52u64 | ((((l2 as u64)>>16)&0xffff) << 16)); e::log(0xCB53u64 | (((tick_cnt as u64)&0xffff) << 16)); }
                 if cnt_oth==100 || cnt_oth==2000 || cnt_oth==5000 { let t380 = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x380) as *const u32) }; e::log(0xCB40u64 | (((lvt as u64) & 0xffff) << 16)); e::log(0xCB41u64 | (((lvt as u64)>>16 & 0xffff) << 16)); e::log(0xCB42u64 | (((t380 as u64) & 0xffff) << 16)); }
                 if (cnt_oth & 0x1f) == 0 && cnt_oth < 600 { let jf = unsafe { core::ptr::read_volatile((rgn_va + 0x3a09a00usize) as *const u64) }; e::log(0xCB30u64 | ((jf & 0xffff) << 16)); e::log(0xCB31u64 | (((jf>>16)&0xffff)<<16)); e::log(0xCB32u64 | (((jf>>32)&0xffff)<<16)); }
