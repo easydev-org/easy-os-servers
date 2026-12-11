@@ -425,6 +425,13 @@ pub extern "C" fn _start() -> ! {
     e::vcpu_trapio(slot, 0x41, true);
     e::vcpu_trapio(slot, 0x42, true);
     e::vcpu_trapio(slot, 0x43, true);
+    // Let L0 virtualize FS/GS/KERNEL_GS base MSRs so the guest's `swapgs` (used by
+    // syscall entry) swaps the *hardware* MSRs correctly. Emulating these in the
+    // VMM broke swapgs -> double fault at the first syscall. This must run AFTER
+    // vcpu_create (bitmap owned by the vcpu).
+    e::vcpu_msr_passthru(slot, 0xc0000100); // FS_BASE
+    e::vcpu_msr_passthru(slot, 0xc0000101); // GS_BASE
+    e::vcpu_msr_passthru(slot, 0xc0000102); // KERNEL_GS_BASE
 
     // ---- Exit-dispatch loop: ALL policy lives here (NOVA-style). The kernel only
     // entered the guest, captured GPRs + exit reason + qual, and returned. We read
