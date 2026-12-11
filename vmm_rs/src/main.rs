@@ -119,7 +119,8 @@ pub extern "C" fn _start() -> ! {
     if rgn_pa == 0 || rgn_pa == u64::MAX { e::log(FAIL | (2 << 16)); e::exit(1); }
     // Boot mode at guest GPA 0x1008: 0=64-bit long mode (default), 1=32-bit
     // protected (unikraft/wasm), 2=64-bit direct (Linux vmlinux already staged).
-    let boot_mode = unsafe { core::ptr::read_volatile((rgn_va + 0x1008usize) as *const u8) };
+    let raw_mode = unsafe { core::ptr::read_volatile((rgn_va + 0x1008usize) as *const u8) };
+    let boot_mode: u8 = if raw_mode == 1 { 1 } else { 0 };
 
 
     // Fixed-offset layout within the region.
