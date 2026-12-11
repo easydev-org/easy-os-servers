@@ -334,8 +334,8 @@ pub extern "C" fn _start() -> ! {
     // The kernel stashed the MMIO base @0x20 and disk capacity (512B sectors) @0x28 in the RAM
     // region, and granted the raw disk image as the 2nd SharedRegion cap (RAM is the 1st).
     unsafe {
-        let vb = core::ptr::read_volatile((rgn_va + 0x20usize) as *const u64);
-        let sec = core::ptr::read_volatile((rgn_va + 0x28usize) as *const u64);
+        let vb = core::ptr::read_volatile((rgn_va + 0x1020usize) as *const u64);
+        let sec = core::ptr::read_volatile((rgn_va + 0x1028usize) as *const u64);
         if vb != 0 && sec != 0 {
             VIRT_BASE = vb;
             DISK_SECTORS = sec;
