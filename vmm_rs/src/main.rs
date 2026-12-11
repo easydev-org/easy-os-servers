@@ -699,16 +699,16 @@ pub extern "C" fn _start() -> ! {
                         let new = (cur & (1 << 10)) | (val & !(1u64 << 10));
                         e::vcpu_vmwrite(slot, 0x2806, new);
                     }
-                    0xc0000101 => { // GS_BASE: shadow (kernel loads it into VMCS on entry)
+                    0xc0000101 => { // GS_BASE: update the entry-MSR-load slot 4 so the
+                        // hardware loads this value at every VM-entry (the list overrides
+                        // the VMCS field, so the slot is the authoritative copy).
                         e::vcpu_vmwrite(slot, 0x6810, val);
                         e::vcpu_setmsrshadow(slot, 0, val);
+                        unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+64+8) as *mut u64, val); } }
                     }
-                    0xc0000102 => { // KERNEL_GS_BASE: write the PHYSICAL MSR so the guest's
-                        // later `swapgs` (syscall/exception entry) sees the right value.
-                        // Updating only the shadow left it 0 -> swapgs made GS=0 -> the
-                        // per-CPU %gs load faulted recursively until the stack guard.
+                    0xc0000102 => { // KERNEL_GS_BASE: update entry-list slot 5.
                         e::vcpu_setmsrshadow(slot, 1, val);
-                        e::msr_write(0xc0000102, val);
+                        unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+80+8) as *mut u64, val); } }
                     }
                     0xc0000100 => { // FS_BASE
                         e::vcpu_vmwrite(slot, 0x680e, val);
