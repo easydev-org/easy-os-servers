@@ -304,13 +304,13 @@ pub extern "C" fn _start() -> ! {
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
     // Preemption timer: Linux needs it (idle driver ticks); PVH must NOT use it during the
     // 32->64-bit transition (it livelocks the stub: every exit is the timer at the same RIP).
-    let pin = ctl(1 << 6, pin_msr); // preemption timer ON for all (PVH uses it to drive LAPIC count updates)
+    let pin = if pvh_early { ctl(0, pin_msr) } else { ctl(1 << 6, pin_msr) };
     let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
     let ent = ctl((1 << 9) | (1 << 15), entry_msr); // IA-32e
 
     let mut ok = true;
     ok &= e::vcpu_vmwrite(slot, CTL_PIN, pin as u64);
-    ok &= e::vcpu_vmwrite(slot, 0x482e, 0x1000000); // preempt timer (~5.7ms @2.9GHz)
+    ok &= e::vcpu_vmwrite(slot, 0x482e, 0x4000); // preempt timer
     ok &= e::vcpu_vmwrite(slot, CTL_PRIMARY, pri as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_SECONDARY, sec as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_EXIT, exi as u64);
@@ -407,7 +407,7 @@ pub extern "C" fn _start() -> ! {
     // faulting), letting us see what Linux trips on. We re-inject it afterwards.
     // PVH has no valid IDT yet during early 64-bit init, so a #PF/#GP would triple-fault
     // silently. Trap #PF(14) and #GP(13) for PVH so we can see the fault vector/RIP/error.
-    let exc_bitmap: u32 = 0; // guest handles its own early faults (no Xen sig now)
+    let exc_bitmap: u32 = if pvh_early { (1 << 14) | (1 << 13) } else { 0 }; // DIAG
     // DIAG: trap #PF (vector 14) and reinject, to observe the recursive-fault chain.
     ok &= e::vcpu_vmwrite(slot, 0x4004, exc_bitmap as u64); // CTL_EXCEPTION_BITMAP
     // EFER: LME=1 and LMA=1. With the "IA-32e mode guest" entry control set, the
@@ -561,58 +561,7 @@ pub extern "C" fn _start() -> ! {
         w32(0, 0);                   // version = 0 (even, stable)
     }
     let mut kc_tick = 0u32;
-    // ---- Real LAPIC timer model (for timer calibration + periodic ticks) ----
-    // FreeBSD's lapic_calibrate divides by the measured LAPIC frequency; a static
-    // current-count yields 0 -> divide fault (trap 18). Model the timer honestly:
-    // current-count (0x390) counts DOWN from init-count (0x380) at the bus/LAPIC rate
-    // derived from the divide config (0x3E0). We emulate it from the host TSC so a
-    // calibration loop that reads 0x390 twice sees a real delta.
-    let lapic_off: usize = 0x0FE03000;
-    let mut lapic_init: u32 = 0;      // last seen init-count
-    let mut lapic_base_tsc: u64 = 0;  // TSC when init-count was (re)written
-    let mut lapic_periodic: bool = false;
-    // LAPIC timer runs at "bus" clock ~ 100 MHz (typical); divide config selects div.
-    // We pick an effective rate of 100 MHz / divide. Guest calibration then derives a
-    // sane lapic_timer_frequency, and periodic mode keeps reloading.
-    let lapic_bus_hz: u64 = 100_000_000;
-    let read_tsc = || -> u64 { let lo:u32; let hi:u32; unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); } ((hi as u64)<<32)|lo as u64 };
-    let host_tsc_hz: u64 = 2_900_000_000;
-    let mut update_lapic = |rgn_va: usize| {
-        let rd = |off: usize| -> u32 { unsafe { core::ptr::read_volatile((rgn_va + lapic_off + off) as *const u32) } };
-        let wr = |off: usize, v: u32| { unsafe { core::ptr::write_volatile((rgn_va + lapic_off + off) as *mut u32, v) } };
-        let init = rd(0x380);
-        let lvt = rd(0x320);
-        // "LVT timer masked" bit 16; periodic bit 17.
-        lapic_periodic = (lvt & (1 << 17)) != 0;
-        if init != lapic_init {
-            lapic_init = init;
-            lapic_base_tsc = read_tsc();
-        }
-        if init == 0 { return; }
-        // How many LAPIC ticks have elapsed since the reload?
-        let now = read_tsc();
-        let elapsed_tsc = now.wrapping_sub(lapic_base_tsc);
-        // tsc_per_lapic_tick = host_tsc_hz / lapic_bus_hz  (divide config approx ignored here;
-        // the guest calibrates against wall clock, so an approximate constant is fine).
-        let lapic_ticks_elapsed = (elapsed_tsc as u128 * lapic_bus_hz as u128 / host_tsc_hz as u128) as u64;
-        let count = if lapic_ticks_elapsed >= init as u64 {
-            if lapic_periodic {
-                let rem = (lapic_ticks_elapsed % init as u64) as u32;
-                lapic_base_tsc = now.wrapping_sub((elapsed_tsc as u128 % ((init as u128 * host_tsc_hz as u128)/lapic_bus_hz as u128 + 1)) as u64);
-                init - rem
-            } else { 0 }
-        } else {
-            init - (lapic_ticks_elapsed as u32)
-        };
-        wr(0x390, count);
-        if unsafe { PVH_MODE } && (count & 0x3ff) == 0 {
-            e::log(0xDB90u64|(((init as u64)&0xffff)<<16));
-            e::log(0xDB91u64|(((count as u64)&0xffff)<<16));
-            e::log(0xDB92u64|(((lvt as u64)&0xffff)<<16));
-        }
-    };
     for _ in 0..300000 {
-        if unsafe { PVH_MODE } { update_lapic(rgn_va); }
         let reason = e::vcpu_run(slot);
         n += 1;
         unsafe { if KVMCLOCK_ON && (n % 8 == 0) { update_kvmclock(rgn_va, KVMCLOCK_GPA); } }
@@ -782,28 +731,24 @@ pub extern "C" fn _start() -> ! {
                 // Xen/PVH path; a KVM signature made FreeBSD fall through to a broken branch
                 // (jump to 0). Linux doesn't care (it uses its own boot_params path).
                 if leaf == 0x4000_0000 {
-                    // Present the KVM hypervisor signature ("KVMKVMKVM") with max basic leaf
-                    // 0x40000010. FreeBSD's LAPIC calibration reads EBX from leaf 0x40000010 (TSC
-                    // KHz) ONLY when this max leaf allows it; without it lapic_timer_frequency=0
-                    // -> divide fault (trap 18). FreeBSD has first-class KVM-guest support, so a
-                    // clean KVM signature (not Xen) is the correct, self-consistent description.
-                    a = 0; b = 0; c = 0; d = 0; // no hypervisor leaves (FreeBSD uses LAPIC/tsc calibration)
-                }
-                // No Xen version/feature signatures: FreeBSD must NOT think it is on Xen
-                // (0x40000001 = xenver would route it to the hypercall-dependent Xen-PV path).
-                if leaf == 0x4000_0001 || leaf == 0x4000_0002 || leaf == 0x4000_0003 {
+                    // No hypervisor signature: plain PVH guests (FreeBSD/NetBSD via start_info)
+                    // must NOT think they are on Xen, or they take the Xen-PV path (hypercalls /
+                    // a different early pmap) and fault. easyemu boots them without one too.
                     a = 0; b = 0; c = 0; d = 0;
                 }
-                // KVM/Hyper-V "TSC frequency in KHz" leaf (0x40000010). FreeBSD's LAPIC
-                // calibration reads EBX from here to size lapic_timer_frequency; returning 0
-                // made it divide by zero (trap 18). Report the real ~2.9 GHz TSC.
-                if leaf == 0x4000_0010 {
-                    // TSC frequency. FreeBSD's LAPIC calibration reads EBX here (cmp %ebx);
-                    // set both EAX and EBX to the ~2.9 GHz rate in KHz so no divide-by-zero.
-                    a = 2_900_000; b = 2_900_000; c = 0; d = 0;
+                if leaf == 0x4000_0001 {
+                    if unsafe { PVH_MODE } { a = 0x0004_0011; } else { a = 0; } // Xen 4.17 only for PVH
+                    b = 0; c = 0; d = 0;
                 }
-                // KVM pvclock system time leaves (0x40000020..0x40000022) — not needed, zero.
-                if leaf >= 0x4000_0020 && leaf <= 0x4000_0022 { a = 0; b = 0; c = 0; d = 0; }
+                // Xen leaves used by early PVH: 0x40000002 (extra), 0x40000003 (features).
+                if leaf == 0x4000_0002 {
+                    a = 0x0000_0005; // major=0, minor=5
+                    b = 0; c = 0; d = 0;
+                }
+                if leaf == 0x4000_0003 {
+                    // XEN_CPUID_FEAT flags: report a modest feature set (PV, timers).
+                    a = 0; b = 0; c = 0; d = 0;
+                }
                 e::vcpu_setgpr(slot, RAX, a as u64);
                 e::vcpu_setgpr(slot, RBX, b as u64);
                 e::vcpu_setgpr(slot, RCX, c as u64);
@@ -965,37 +910,6 @@ pub extern "C" fn _start() -> ! {
                 // do NOT break: continue the loop so the injected interrupt is delivered
             }
             2 => { // triple fault
-                // DIAG: precise 4-level walk for the faulting kernel VA at triple fault.
-                {
-                    let cr3 = e::vcpu_vmread(slot, 0x6802) & !0xfffu64;
-                    let va: u64 = 0xffff_ffff_8094_1fbc;
-                    let rdw = |g: u64| -> u64 { unsafe { core::ptr::read_volatile((rgn_va + (g as usize & 0x0fff_ffff)) as *const u64) } };
-                    let i4=((va>>39)&0x1ff) as u64; let i3=((va>>30)&0x1ff) as u64;
-                    let i2=((va>>21)&0x1ff) as u64; let i1=((va>>12)&0x1ff) as u64;
-                    let e4=rdw(cr3+i4*8); let e3= if e4&1!=0 {rdw((e4&0xf_ffff_ffff_f000)+i3*8)}else{0};
-                    let e2= if e3&1!=0 && e3&0x80==0 {rdw((e3&0xf_ffff_ffff_f000)+i2*8)}else{0};
-                    let e1= if e2&1!=0 && e2&0x80==0 {rdw((e2&0xf_ffff_ffff_f000)+i1*8)}else{0};
-                    let dump=|tag:u64,v:u64| { e::log(tag|((v&0xffff)<<16)); e::log(tag+1|(((v>>16)&0xffff)<<16)); e::log(tag+2|(((v>>32)&0xffff)<<16)); e::log(tag+3|(((v>>48)&0xffff)<<16)); };
-                    dump(0xD050,e4); dump(0xD054,e3); dump(0xD058,e2); dump(0xD05C,e1);
-                    e::log(0xD060u64|((i4<<16))); e::log(0xD061u64|((i3<<16))); e::log(0xD062u64|((i2<<16))); e::log(0xD063u64|((i1<<16)));
-                    e::log(0xD064u64|((cr3&0xffff)<<16)); e::log(0xD065u64|(((cr3>>16)&0xffff)<<16));
-                    // bytes at expected phys 0x941fbc
-                    let w=rdw(0x941fbcu64);
-                    dump(0xD068,w);
-                }
-                // DIAG: dump the globals pmap_bootstrap uses to size the kernel map.
-                // VA->phys = VA - 0xffffffff80000000 (KERNBASE). Read via the EPT region.
-                let rdp = |va: u64| -> u64 {
-                    let ph = va.wrapping_sub(0xffff_ffff_8000_0000) as usize;
-                    unsafe { core::ptr::read_volatile((rgn_va + (ph & 0x0fff_ffff)) as *const u64) }
-                };
-                let g568 = rdp(0xffff_ffff_8108_8568); // likely kernend / virtual_end base
-                let g570 = rdp(0xffff_ffff_8108_8570);
-                let g590 = rdp(0xffff_ffff_8108_8590); // virtual_end (computed)
-                for (tag, v) in [(0xD040u64,g568),(0xD041u64,g570),(0xD042u64,g590)] {
-                    e::log(tag|((v&0xffff)<<16)); e::log(tag+1|(((v>>16)&0xffff)<<16));
-                    e::log(tag+2|(((v>>32)&0xffff)<<16)); e::log(tag+3|(((v>>48)&0xffff)<<16));
-                }
                 let cr3 = e::vcpu_vmread(slot, 0x6802);
                 let cr0 = e::vcpu_vmread(slot, 0x6800);
                 let rip = e::vcpu_vmread(slot, 0x681e);
@@ -1348,7 +1262,7 @@ pub extern "C" fn _start() -> ! {
                     e::log(0xC812u64 | (((rp >> 16) & 0xffff) << 16));
                     e::log(0xC813u64 | (((rp >> 32) & 0xffff) << 16));
                 }
-                e::vcpu_vmwrite(slot, 0x482e, 0x1000000);
+                e::vcpu_vmwrite(slot, 0x482e, 0x4000);
             }
             1 => {
                 // External interrupt exit: no emulated PIC delivered it; ignore and resume
