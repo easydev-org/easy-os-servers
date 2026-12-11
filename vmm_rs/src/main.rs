@@ -1702,7 +1702,13 @@ pub extern "C" fn _start() -> ! {
                     let wake = if vec >= 0x20 && vec < 0xff { vec } else { 0x20 };
                     let guest_if = (e::vcpu_vmread(slot, 0x6820) & (1<<9)) != 0;
                     let dl = unsafe { TSC_DEADLINE };
-                    if !guest_if { /* IF=0: do not inject (would be a rejected VM-entry) */ }
+                    // PVH (FreeBSD/NetBSD) guests: do NOT synthesize timer interrupts. Their early
+                    // boot has a fragile IDT/timer setup; an injected vector that arrives before the
+                    // handler/APIC TPR is ready raises an exception INSIDE the guest that (with no
+                    // exception bitmap) becomes #PF -> #DF -> triple fault with no VM-exit we can see.
+                    // They drive time from the i8254/LAPIC model instead. Linux keeps the injection.
+                    if unsafe { PVH_MODE } { /* no synthetic IRQ for PVH */ }
+                    else if !guest_if { /* IF=0: do not inject (would be a rejected VM-entry) */ }
                     else {
                     if dl != 0 && now.wrapping_sub(dl) < (1u64 << 63) {
                         e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | wake);
