@@ -985,8 +985,8 @@ pub extern "C" fn _start() -> ! {
                 if leaf == 0xb || leaf == 0x1f || leaf == 0x21 { a=0; b=0; c=0; d=0; }
                 if leaf == 0xd { a=0; b=0; c=0; d=0; } // no XSAVE state enumeration
                 if leaf == 5 { a=0; b=0; c=0; d=0; } // no MONITOR/MWAIT (MWAIT doesn't VM-exit -> guest freeze)
-                if leaf == 0x15 && unsafe { PVH_MODE } { a = 1; b = 100; c = 29_000_000; d = 0; }
-                if leaf == 0x16 && unsafe { PVH_MODE } { a = 2900; b = 2900; c = 100; d = 0; }
+                if leaf == 0x15 { a = 1; b = 100; c = 29_000_000; d = 0; } // TSC=29MHz*100=2.9GHz for all guests
+                if leaf == 0x16 { a = 2900; b = 2900; c = 100; d = 0; } // base/max 2900MHz for all guests
                 // Leaf 0x80000001 EDX bit27 = RDTSCP. Nested VMX here does not permit the
                 // RDTSCP instruction; the delay_tsc alternative patches rdtsc->rdtscp when
                 // the feature is advertised -> #UD. Mask it so plain rdtsc is used.
