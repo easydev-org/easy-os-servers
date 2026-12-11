@@ -674,7 +674,7 @@ pub extern "C" fn _start() -> ! {
                 if msrw == 0xc0000101 || msrw == 0xc0000102 {
                     let vv = (e::vcpu_getgpr(slot, RAX) & 0xffff_ffff) | ((e::vcpu_getgpr(slot, RDX) & 0xffff_ffff) << 32);
                     e::log(0xDB00u64|(((n as u64)&0xffff)<<16));
-                    e::log(0xDB01u64|((msrw&0xffff)<<16));
+                    e::log(0xDB01u64|(((msrw as u64)&0xffff)<<16));
                     e::log(0xDB02u64|((vv&0xffff)<<16)); e::log(0xDB03u64|(((vv>>16)&0xffff)<<16));
                     e::log(0xDB04u64|(((vv>>32)&0xffff)<<16)); e::log(0xDB05u64|(((vv>>48)&0xffff)<<16));
                 }
