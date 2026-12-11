@@ -589,12 +589,10 @@ pub extern "C" fn _start() -> ! {
             let pd_i = ((base_i >> 21) & 0x1ff) as usize;
             wr(rgn_va + EPT_PDPT + pdpt_i*8, (rgn_pa + L_PD as u64) | EPT_R | EPT_W | EPT_X);
             wr(rgn_va + L_PD + pd_l*8, (rgn_pa + L_PT as u64) | EPT_R | EPT_W | EPT_X);
-            // IOAPIC (0xFEC00000) is left UNMAPPED in EPT (pd_i entry stays 0) so every access
-            // traps to reason 48, where handle_ioapic_mov() models IOREGSEL/IOWIN + the redirection
-            // table. This lets us LEARN the vector FreeBSD programs for the virtio GSI (10) and
-            // inject the block-completion interrupt. The LAPIC page stays mapped (guest reads/writes
-            // it natively for its timer/EOI).
-            let _ = pd_i;
+            // IOAPIC stays MAPPED (RW) — trapping it regressed the device version/attach. We read
+            // the guest's programmed redirection vector back out of the backing page instead (see
+            // the IOAPIC vector poll in the main loop).
+            wr(rgn_va + L_PD + pd_i*8, (rgn_pa + L_PT_IO as u64) | EPT_R | EPT_W | EPT_X);
             // REAL LAPIC / IOAPIC device model. 1:1 physical backing pages the guest reads; writes
             // are serviced by our userspace model (see reason 48). Start RW so APIC init reads work;
             // the timer path injects interrupts on real TSC deadlines.
