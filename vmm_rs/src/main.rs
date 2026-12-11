@@ -283,9 +283,15 @@ pub extern "C" fn _start() -> ! {
     // with ZERO per-exit software cost and no contamination of easyos's host MSRs.
     {
         // 4 list entries * 16 bytes = 64 bytes fit in one page.
-        if let Some(ut) = e::untyped_create(1) {
-            if let Some(fr) = e::untyped_retype_frame(ut, 0) {
-                if let Some(va) = e::map_frame(fr) {
+        let uto = e::untyped_create(1);
+        e::log(0xDE41u64 | ((uto.is_some() as u64) << 16));
+        if let Some(ut) = uto {
+            let fro = e::untyped_retype_frame(ut, 0);
+            e::log(0xDE42u64 | ((fro.is_some() as u64) << 16));
+            if let Some(fr) = fro {
+                let vao = e::map_frame(fr);
+                e::log(0xDE43u64 | ((vao.is_some() as u64) << 16));
+                if let Some(va) = vao {
                     let pa = e::shared_phys(fr);
                     if pa != 0 && pa != u64::MAX {
                         let msrs: [u32;4] = [0xc0000081, 0xc0000082, 0xc0000083, 0xc0000084];
