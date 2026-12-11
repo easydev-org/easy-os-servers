@@ -1269,10 +1269,42 @@ pub extern "C" fn _start() -> ! {
                 let rip = e::vcpu_vmread(slot, 0x681e);
                 // Walk the guest's own 4-level tables for the fault RIP VA (using cr3) to see if the
                 // page is present. rip here = 0xffff80941fbc (note only 32 high bits set).
+                let cr4 = e::vcpu_vmread(slot, 0x6804);
                 e::log(0xDE91u64 | (((n as u64) & 0xffff) << 16));
                 e::log(0xE100u64 | ((cr3 & 0xffff) << 16)); e::log(0xE101 | (((cr3>>16)&0xffff)<<16)); e::log(0xE102 | (((cr3>>32)&0xffff)<<16));
                 e::log(0xE103u64 | ((cr0 & 0xffff) << 16));
                 e::log(0xE107u64 | (((cr0>>16)&0xffff) << 16)); // CR0 bit31 (PG) lives here
+                e::log(0xE108u64 | ((cr4 & 0xffff) << 16)); e::log(0xE109 | (((cr4>>16)&0xffff)<<16)); // CR4 (LA57=bit12, PAE=bit5)
+                // Read the actual instruction bytes at the computed physical address of RIP
+                // (via the guest's own page walk) to confirm what the CPU is fetching.
+                {
+                    let c = cr3 & !0xfffu64;
+                    let rdw = |g: u64| -> u64 { unsafe { core::ptr::read_volatile((rgn_va + (g as usize & 0x0fff_ffff)) as *const u64) } };
+                    let i4=((rip>>39)&0x1ff) as u64; let i3=((rip>>30)&0x1ff) as u64; let i2=((rip>>21)&0x1ff) as u64; let i1=((rip>>12)&0x1ff) as u64;
+                    let e4=rdw(c+i4*8);
+                    let mut phys: u64 = u64::MAX;
+                    if e4&1!=0 {
+                        let e3=rdw((e4&0xf_ffff_ffff_f000)+i3*8);
+                        if e3&1!=0 {
+                            if e3&0x80!=0 { phys=(e3&0xf_ffff_c000_0000)|(rip&0x3fff_ffff); }
+                            else {
+                                let e2=rdw((e3&0xf_ffff_ffff_f000)+i2*8);
+                                if e2&1!=0 {
+                                    if e2&0x80!=0 { phys=(e2&0xf_ffff_ffe0_0000)|(rip&0x1f_ffff); }
+                                    else {
+                                        let pte=rdw((e2&0xf_ffff_ffff_f000)+i1*8);
+                                        if pte&1!=0 { phys=(pte&0xf_ffff_ffff_f000)|(rip&0xfff); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    e::log(0xE170u64 | ((phys & 0xffff) << 16)); e::log(0xE171 | (((phys>>16)&0xffff)<<16)); e::log(0xE172 | (((phys>>32)&0xffff)<<16));
+                    if phys != u64::MAX && phys < 0x0fff_0000 {
+                        let mut b=0u64; for k in 0..8 { b |= (unsafe{core::ptr::read_volatile((rgn_va+(phys as usize)+k) as *const u8)} as u64)<<(k*8); }
+                        e::log(0xE173u64 | ((b & 0xffff) << 16)); e::log(0xE174 | (((b>>16)&0xffff)<<16)); e::log(0xE175 | (((b>>32)&0xffff)<<16)); e::log(0xE176 | (((b>>48)&0xffff)<<16));
+                    }
+                }
                 e::log(0xE104u64 | ((rip & 0xffff) << 16)); e::log(0xE105 | (((rip>>16)&0xffff)<<16)); e::log(0xE106 | (((rip>>32)&0xffff)<<16));
                 // CR2 = last faulting linear address (captured by the kernel mechanism on exit).
                 {
