@@ -905,13 +905,18 @@ pub extern "C" fn _start() -> ! {
             let wr = |off: usize, v: u32| { unsafe { core::ptr::write_volatile((rgn_va + lapic_off + off) as *mut u32, v) } };
             let init = rd(0x380);
             let lvt = rd(0x320);
-            let periodic = (lvt & (1 << 17)) != 0;
             if init != lapic_init_seen { lapic_init_seen = init; lapic_base_tsc = read_tsc(); }
             if init != 0 {
                 let now = read_tsc();
                 let elapsed = (now.wrapping_sub(lapic_base_tsc) as u128 * lapic_bus_hz as u128 / host_tsc_hz as u128) as u64;
                 let initv = init as u64;
-                let count = if elapsed >= initv { if periodic { initv - (elapsed % initv) } else { 0 } } else { initv - elapsed };
+                // Free-running SAWTOOTH current count in [1, initv]. FreeBSD's lapic_calibrate_timer
+                // (clockcalib) derives the LAPIC frequency by watching 0x390 DECREASE against the
+                // timecounter. A true one-shot would sit at 0 forever once the guest first reads it
+                // late (base_tsc was set when 0x380 was written, long before calibration), so the
+                // calibration loop would never see movement and spin forever. A sawtooth always
+                // moves and is a faithful-enough device approximation for a decrementing timer.
+                let count = initv - (elapsed % initv);
                 wr(0x390, count as u32);
             }
         }
