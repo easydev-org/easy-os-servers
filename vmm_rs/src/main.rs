@@ -832,6 +832,7 @@ pub extern "C" fn _start() -> ! {
         e::vcpu_vmwrite(slot, 0x482e, 0x4000);
         let reason = e::vcpu_run(slot);
         n += 1;
+        if n % 50000 == 0 { e::log(0xCB00u64 | (((n/1000) as u64 & 0xffff)<<16)); e::log(0xCB01u64 | ((reason & 0xffff)<<16)); }
         unsafe { if KVMCLOCK_ON && (n % 8 == 0) { update_kvmclock(rgn_va, KVMCLOCK_GPA); } }
         let _ = kc_tick; kc_tick = kc_tick.wrapping_add(1);
         if n % 2000 == 0 {
