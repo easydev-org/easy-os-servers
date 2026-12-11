@@ -1273,6 +1273,12 @@ pub extern "C" fn _start() -> ! {
                 e::log(0xE103u64 | ((cr0 & 0xffff) << 16));
                 e::log(0xE107u64 | (((cr0>>16)&0xffff) << 16)); // CR0 bit31 (PG) lives here
                 e::log(0xE104u64 | ((rip & 0xffff) << 16)); e::log(0xE105 | (((rip>>16)&0xffff)<<16)); e::log(0xE106 | (((rip>>32)&0xffff)<<16));
+                // CR2 = last faulting linear address (captured by the kernel mechanism on exit).
+                {
+                    let cr2 = e::vcpu_exitinfo(slot, 30);
+                    e::log(0xE160u64 | ((cr2 & 0xffff) << 16)); e::log(0xE161 | (((cr2>>16)&0xffff)<<16));
+                    e::log(0xE162 | (((cr2>>32)&0xffff)<<16)); e::log(0xE163 | (((cr2>>48)&0xffff)<<16));
+                }
                 {
                     let c = cr3 & !0xfffu64;
                     let rdw = |g: u64| -> u64 { unsafe { core::ptr::read_volatile((rgn_va + (g as usize & 0x0fff_ffff)) as *const u64) } };
