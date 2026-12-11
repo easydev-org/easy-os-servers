@@ -407,7 +407,7 @@ pub extern "C" fn _start() -> ! {
     // faulting), letting us see what Linux trips on. We re-inject it afterwards.
     // PVH has no valid IDT yet during early 64-bit init, so a #PF/#GP would triple-fault
     // silently. Trap #PF(14) and #GP(13) for PVH so we can see the fault vector/RIP/error.
-    let exc_bitmap: u32 = 0; // guest handles its own early faults
+    let exc_bitmap: u32 = if pvh_early { (1 << 14) | (1 << 13) } else { 0 }; // DIAG
     // DIAG: trap #PF (vector 14) and reinject, to observe the recursive-fault chain.
     ok &= e::vcpu_vmwrite(slot, 0x4004, exc_bitmap as u64); // CTL_EXCEPTION_BITMAP
     // EFER: LME=1 and LMA=1. With the "IA-32e mode guest" entry control set, the
