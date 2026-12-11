@@ -487,8 +487,8 @@ pub extern "C" fn _start() -> ! {
     for _ in 0..300000 {
         let reason = e::vcpu_run(slot);
         n += 1;
-        if n % 300 == 0 && n > 500 {
-            for kk in 0..4 {
+        if n % 40 == 0 {
+            for kk in 0..8 {
                 let idx = (ring_i + RING - 4 + kk) % RING;
                 let r = ring[idx];
                 if r[0]==0 { continue; }
