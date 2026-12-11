@@ -1196,7 +1196,16 @@ pub extern "C" fn _start() -> ! {
                     let cnt = if pit_divisor == 0 { 0 } else { (pit_divisor as u64).wrapping_sub(elapsed % (pit_divisor as u64 + 1)) };
                     let ne = (rax & !0xff) | (cnt & 0xff); e::vcpu_setgpr(slot, 0, ne);
                 } else if port == 0x61 && is_in {
-                    let ne = (rax & !0xff) | 0x20; // bit5 OUT2 set (counter expired/terminal count)
+                    // Port B: bit5=OUT2 (channel-2 output). FreeBSD's i8254_delay polls bit5:
+                    // while OUT2 is 0 the delay is still running; it returns when OUT2 goes 1 at
+                    // terminal count. Returning 1 immediately made DELAY finish ~13x too early,
+                    // so TSC calibration measured ~229 MHz. Reflect the real channel-2 countdown.
+                    let lo: u32; let hi: u32;
+                    unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
+                    let now_tsc = ((hi as u64)<<32)|lo as u64;
+                    let elapsed = (now_tsc.wrapping_sub(pit_tsc_at_prog) as u128 * 1_193_182u128 / 2_900_000_000u128) as u64;
+                    let out2 = if pit_divisor == 0 || elapsed >= pit_divisor as u64 { 0x20u64 } else { 0 };
+                    let ne = (rax & !0x20) | out2;
                     e::vcpu_setgpr(slot, 0, ne);
                 }
                 if port == 0x70 && !is_in {
