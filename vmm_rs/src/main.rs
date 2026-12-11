@@ -512,23 +512,21 @@ pub extern "C" fn _start() -> ! {
     for _ in 0..300000 {
         let reason = e::vcpu_run(slot);
         n += 1;
-        // Dump pcpu_hot (current_task@0, top_of_stack@8) at guest GS base as the
-        // userspace->kernel transition happens. This is what entry_SYSCALL_64 reads.
-        if n>=40000 && n<=60000 && n%500==0 {
-            let cr3 = e::vcpu_vmread(slot, 0x6802);
-            let gsb = e::vcpu_vmread(slot, 0x6810);
+        // Log CS + GUEST_GS_BASE(0x6810) + RIP + RSP at every exit in a tight window
+        // around the userspace->kernel transition, to see if GS base is sane.
+        if n>=44000 && n<=47500 {
             let cs = e::vcpu_vmread(slot, 0x0802);
-            let gpa = unsafe { gva_to_gpa(rgn_va, cr3, gsb) };
-            let rd = |off: u64| -> u64 { if gpa==u64::MAX||gpa==0 { 0 } else { unsafe { core::ptr::read_volatile((rgn_va + (gpa as usize & 0x0fff_ffff) + off as usize) as *const u64) } } };
-            let cur = rd(0); let tos = rd(8);
+            let gsb = e::vcpu_vmread(slot, 0x6810);
+            let gsk = e::vcpu_vmread(slot, 0x6812); // (may be unsupported)
+            let rip = e::vcpu_vmread(slot, 0x681e);
+            let rsp = e::vcpu_vmread(slot, 0x681c);
             e::log(0xE400u64|(((n as u64)&0xffff)<<16));
             e::log(0xE401u64|((cs&0xffff)<<16));
-            // cur (4 words)
-            e::log(0xE402u64|((cur&0xffff)<<16)); e::log(0xE403u64|(((cur>>16)&0xffff)<<16));
-            e::log(0xE404u64|(((cur>>32)&0xffff)<<16)); e::log(0xE405u64|(((cur>>48)&0xffff)<<16));
-            // tos (4 words)
-            e::log(0xE406u64|((tos&0xffff)<<16)); e::log(0xE407u64|(((tos>>16)&0xffff)<<16));
-            e::log(0xE408u64|(((tos>>32)&0xffff)<<16)); e::log(0xE409u64|(((tos>>48)&0xffff)<<16));
+            e::log(0xE402u64|((gsb&0xffff)<<16)); e::log(0xE403u64|(((gsb>>16)&0xffff)<<16));
+            e::log(0xE404u64|(((gsb>>32)&0xffff)<<16)); e::log(0xE405u64|(((gsb>>48)&0xffff)<<16));
+            e::log(0xE406u64|((rsp&0xffff)<<16)); e::log(0xE407u64|(((rsp>>32)&0xffff)<<16));
+            e::log(0xE408u64|((rip&0xffff)<<16)); e::log(0xE409u64|(((rip>>32)&0xffff)<<16));
+            e::log(0xE40Au64|((gsk&0xffff)<<16)); e::log(0xE40Bu64|(((gsk>>32)&0xffff)<<16));
         }
         if n <= 40 { e::log(0xC700u64 | (((n as u64) & 0xffff) << 16)); e::log(0xC701u64 | ((reason & 0xffff) << 16)); }
         if (n <= 6 || (n>=3000 && n<=3010)) { let rp = e::vcpu_vmread(slot,0x681e); e::log(0xC800u64|(((n as u64)&0xffff)<<16)); e::log(0xC801u64|((reason&0xffff)<<16)); e::log(0xC802u64|((rp&0xffff)<<16)); e::log(0xC803u64|(((rp>>16)&0xffff)<<16)); }
