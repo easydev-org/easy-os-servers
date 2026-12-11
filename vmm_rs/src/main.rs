@@ -167,6 +167,18 @@ unsafe fn virtio_mmio_access(rgn_va: usize, off: u64, is_write: bool, size: usiz
 /// Decode a simple `mov`/`movzx` access to an absolute MMIO address and perform it, then advance
 /// RIP. Handles the forms Linux's virtio-mmio driver uses: MOV r8/16/32/64 <-> moffs/mem, plus
 /// imm->mem. We re-read the instruction bytes from guest memory at RIP.
+// Total length of `opcode + ModRM [ +SIB] [ +disp]` given the ModRM byte (excludes prefixes).
+fn modrm_len(b1: u8) -> usize {
+    let md = (b1 >> 6) & 3;
+    let rm = b1 & 7;
+    let mut len = 2usize; // opcode + modrm
+    if md != 3 && rm == 4 { len += 1; } // SIB
+    if md == 1 { len += 1; } // disp8
+    else if md == 2 { len += 4; } // disp32
+    else if md == 0 && rm == 5 { len += 4; } // disp32 (rip-relative / absolute)
+    len
+}
+
 unsafe fn handle_mmio_mov(rgn_va: usize, slot: usize, cr3: u64, rip: u64, gpa: u64) -> bool {
     let mut ipa = gva_to_gpa(rgn_va, cr3, rip);
     if ipa == u64::MAX {
@@ -208,14 +220,14 @@ unsafe fn handle_mmio_mov(rgn_va: usize, slot: usize, cr3: u64, rip: u64, gpa: u
             e::vcpu_getgpr(slot, reg_field as u64) & (if size==1 {0xff} else if size==8 {!0u64} else {0xffff_ffff})
         };
         virtio_mmio_access(rgn_va, off, true, size, v);
-        let ilen = (if is_imm { 2 + if size==1 {1} else {4} } else { 2 }) + pfx;
+        let ilen = (if is_imm { 2 + if size==1 {1} else {4} } else { modrm_len(b1) }) + pfx;
         e::vcpu_vmwrite(slot, 0x681e, rip + ilen as u64);
     } else {
         let v = virtio_mmio_access(rgn_va, off, false, size, 0);
         if size == 1 { let old = e::vcpu_getgpr(slot, reg_field as u64) & !0xffu64; e::vcpu_setgpr(slot, reg_field as u64, old | (v & 0xff)); }
         else if size==8 { e::vcpu_setgpr(slot, reg_field as u64, v); }
         else { e::vcpu_setgpr(slot, reg_field as u64, v & 0xffff_ffff); }
-        let ilen = 2 + pfx;
+        let ilen = modrm_len(b1) + pfx;
         e::vcpu_vmwrite(slot, 0x681e, rip + ilen as u64);
     }
     true
