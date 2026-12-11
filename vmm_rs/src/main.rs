@@ -304,7 +304,7 @@ pub extern "C" fn _start() -> ! {
 
     let mut ok = true;
     ok &= e::vcpu_vmwrite(slot, CTL_PIN, pin as u64);
-    ok &= e::vcpu_vmwrite(slot, 0x482e, 0x4000000); // preempt timer
+    ok &= e::vcpu_vmwrite(slot, 0x482e, 0x4000); // preempt timer
     ok &= e::vcpu_vmwrite(slot, CTL_PRIMARY, pri as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_SECONDARY, sec as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_EXIT, exi as u64);
@@ -1230,7 +1230,7 @@ pub extern "C" fn _start() -> ! {
                     e::log(0xC812u64 | (((rp >> 16) & 0xffff) << 16));
                     e::log(0xC813u64 | (((rp >> 32) & 0xffff) << 16));
                 }
-                e::vcpu_vmwrite(slot, 0x482e, 0x4000000);
+                e::vcpu_vmwrite(slot, 0x482e, 0x4000);
             }
             1 => {
                 // External interrupt exit: no emulated PIC delivered it; ignore and resume
