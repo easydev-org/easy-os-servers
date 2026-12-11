@@ -605,6 +605,11 @@ pub extern "C" fn _start() -> ! {
             init - (lapic_ticks_elapsed as u32)
         };
         wr(0x390, count);
+        if unsafe { PVH_MODE } && (count & 0x3ff) == 0 {
+            e::log(0xDB90u64|((init&0xffff)<<16));
+            e::log(0xDB91u64|((count&0xffff)<<16));
+            e::log(0xDB92u64|((lvt&0xffff)<<16));
+        }
     };
     for _ in 0..300000 {
         update_lapic(rgn_va);
@@ -782,12 +787,7 @@ pub extern "C" fn _start() -> ! {
                     // KHz) ONLY when this max leaf allows it; without it lapic_timer_frequency=0
                     // -> divide fault (trap 18). FreeBSD has first-class KVM-guest support, so a
                     // clean KVM signature (not Xen) is the correct, self-consistent description.
-                    if unsafe { PVH_MODE } {
-                        a = 0x4000_0010;          // max basic hypervisor leaf
-                        b = 0x4b4d_564b;          // "KVMK"
-                        c = 0x564b_4d56;          // "VMKV"
-                        d = 0x0000_004d;          // "M\0\0\0"
-                    } else { a = 0; b = 0; c = 0; d = 0; }
+                    a = 0; b = 0; c = 0; d = 0; // no hypervisor leaves (FreeBSD uses LAPIC/tsc calibration)
                 }
                 // No Xen version/feature signatures: FreeBSD must NOT think it is on Xen
                 // (0x40000001 = xenver would route it to the hypercall-dependent Xen-PV path).
