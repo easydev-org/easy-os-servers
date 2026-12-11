@@ -134,7 +134,7 @@ unsafe fn virtio_mmio_access(rgn_va: usize, off: u64, is_write: bool, size: usiz
         0x004 => { rdval = 2; } // Version = 2 (modern)
         0x008 => { rdval = 2; } // DeviceID = 2 (block)
         0x00c => { rdval = 0x45415359; } // VendorID "EASY"
-        0x010 => { rdval = if VIRT_FSEL == 0 { VIRT_DEVFEAT & 0xffff_ffff } else { (VIRT_DEVFEAT >> 32) & 0xffff_ffff }; } // DeviceFeatures (sel-dependent)
+        0x010 => { rdval = if size >= 8 { VIRT_DEVFEAT } else if VIRT_FSEL == 0 { VIRT_DEVFEAT & 0xffff_ffff } else { (VIRT_DEVFEAT >> 32) & 0xffff_ffff }; } // DeviceFeatures (sel-dependent)
         0x014 => { if is_write { VIRT_FSEL = (val & 0xffff_ffff) as u32; let w = if VIRT_FSEL==0 { VIRT_DEVFEAT & 0xffff_ffff } else { (VIRT_DEVFEAT>>32)&0xffff_ffff }; mirror(0x010, w as u32); } } // DeviceFeaturesSel + mirror selected word to backing 0x010
         0x020 => { // DriverFeatures (low)
             if is_write { /* accept any */ }
