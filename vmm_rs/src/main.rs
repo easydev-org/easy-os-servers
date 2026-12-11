@@ -375,8 +375,6 @@ pub extern "C" fn _start() -> ! {
             unsafe {
                 core::ptr::write_volatile((rgn_va + L_SCRATCH_V + 0x100) as *mut u32, (sec & 0xffff_ffff) as u32);
                 core::ptr::write_volatile((rgn_va + L_SCRATCH_V + 0x104) as *mut u32, ((sec >> 32) & 0xffff_ffff) as u32);
-                let chk = core::ptr::read_volatile((rgn_va + L_SCRATCH_V + 0x100) as *const u32);
-                e::log(0xDEABu64 | ((chk as u64 & 0xffff)<<16));
             }
             e::log(0xDEA3u64 | (((DISK_VA as u64) & 0xffff) << 16));
                 e::log(0xDEA6u64 | ((((DISK_VA as u64)>>16) & 0xffff) << 16));
