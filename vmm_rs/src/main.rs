@@ -777,10 +777,12 @@ pub extern "C" fn _start() -> ! {
                 // Xen/PVH path; a KVM signature made FreeBSD fall through to a broken branch
                 // (jump to 0). Linux doesn't care (it uses its own boot_params path).
                 if leaf == 0x4000_0000 {
-                    // No hypervisor signature: plain PVH guests (FreeBSD/NetBSD via start_info)
-                    // must NOT think they are on Xen, or they take the Xen-PV path (hypercalls /
-                    // a different early pmap) and fault. easyemu boots them without one too.
-                    a = 0; b = 0; c = 0; d = 0;
+                    // Max basic hypervisor leaf = 0x40000010 (TSC-frequency leaf). FreeBSD's
+                    // LAPIC calibration checks this before reading EBX from 0x40000010; if it's
+                    // < 0x40000010 it skips the TSC-freq leaf and computes frequency 0 ->
+                    // divide fault (trap 18). No Xen/KVM signature in EBX/ECX/EDX intentionally
+                    // (plain-PVH guests must not think they're on Xen).
+                    a = 0x4000_0010; b = 0; c = 0; d = 0;
                 }
                 if leaf == 0x4000_0001 {
                     if unsafe { PVH_MODE } { a = 0x0004_0011; } else { a = 0; } // Xen 4.17 only for PVH
