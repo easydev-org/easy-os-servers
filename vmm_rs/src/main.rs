@@ -314,15 +314,21 @@ pub extern "C" fn _start() -> ! {
                 if let Some(va) = vao {
                     let pa = e::region_phys(rg);
                     if pa != 0 && pa != u64::MAX {
-                        // 6 entry-load entries: STAR/LSTAR/CSTAR/FMASK then GS_BASE/KGS.
-                        // GS_BASE(4) and KERNEL_GS_BASE(5) sit at offsets 64/80 so the
-                        // 2-entry VM-exit store list (which writes back the post-`swapgs`
-                        // physical MSRs) lands EXACTLY on them. Together the two lists
-                        // preserve the guest's swapgs phase across every VM-exit: without
-                        // the store list, KERNEL_GS_BASE reverted to 0 and the guest's
-                        // syscall `swapgs` produced GS=0 -> recursive #PF -> stack guard.
-                        let msrs: [u32;6] = [0xc0000081, 0xc0000082, 0xc0000083, 0xc0000084,
-                                             0xc0000101, 0xc0000102];
+                        // 4 entry-load entries: STAR/LSTAR/CSTAR/FMASK (syscall MSRs).
+                        // NOTE: GS_BASE / KERNEL_GS_BASE are deliberately NOT listed.
+                        // GS_BASE is a VMCS field (hardware saves/restores it around each
+                        // exit); forcing it from a list every entry breaks the guest's
+                        // swapgs invariant (user mode expects GS_BASE=0, KGS=percpu), which
+                        // made the entry `swapgs` yield GS=0 -> recursive %gs #PF.
+                        // 5 entry-load entries: STAR/LSTAR/CSTAR/FMASK + KERNEL_GS_BASE.
+                        // KGS occupies slot 4 (msr@pa+64, data@pa+72). GS_BASE itself is a
+                        // VMCS field hardware save/restores automatically, so it is NOT
+                        // listed. KERNEL_GS_BASE has no VMCS field: the exit-store list
+                        // below writes the guest's post-exit KGS value straight back into
+                        // slot 4's data, and the entry list reloads it next entry. That
+                        // keeps the guest's swapgs invariant (user: GS=0/KGS=percpu) intact
+                        // across every VM-exit, so the entry `swapgs` yields the right GS.
+                        let msrs: [u32;5] = [0xc0000081, 0xc0000082, 0xc0000083, 0xc0000084, 0xc0000102];
                         for (i,&m) in msrs.iter().enumerate() {
                             let e0 = va + i*16;
                             unsafe {
@@ -331,20 +337,17 @@ pub extern "C" fn _start() -> ! {
                                 core::ptr::write_unaligned((e0+8) as *mut u64, 0); // filled on WRMSR
                             }
                         }
-                        ok &= e::vcpu_vmwrite(slot, 0x401a, 6);      // ENTRY_MSR_LOAD_COUNT
+                        ok &= e::vcpu_vmwrite(slot, 0x401a, 5);      // ENTRY_MSR_LOAD_COUNT
                         ok &= e::vcpu_vmwrite(slot, 0x401c, pa);     // ENTRY_MSR_LOAD_ADDR (host phys)
-                        // VM-exit store list: capture post-execution GS_BASE/KGS from the
-                        // physical MSRs into entry slots 4/5 (pa+64, pa+80).
-                        unsafe {
-                            core::ptr::write_unaligned((va+96) as *mut u32, 0xc0000101);
-                            core::ptr::write_unaligned((va+100) as *mut u32, 0);
-                            core::ptr::write_unaligned((va+104) as *mut u64, 0);
-                            core::ptr::write_unaligned((va+112) as *mut u32, 0xc0000102);
-                            core::ptr::write_unaligned((va+116) as *mut u32, 0);
-                            core::ptr::write_unaligned((va+120) as *mut u64, 0);
-                        }
-                        ok &= e::vcpu_vmwrite(slot, 0x4016, 2);      // EXIT_MSR_STORE_COUNT
+                        // Exit-store list, 1 entry rooted at pa+64: msr(=0xc0000102)@pa+64,
+                        // data@pa+72 -> overlapping exactly with entry slot 4. Hardware
+                        // saves the physical KERNEL_GS_BASE here on each exit; entry list
+                        // reloads it. Both lists share the slot.
+                        ok &= e::vcpu_vmwrite(slot, 0x4016, 1);      // EXIT_MSR_STORE_COUNT
                         ok &= e::vcpu_vmwrite(slot, 0x4018, pa + 64); // EXIT_MSR_STORE_ADDR
+                        // Enable the exit-store list control (bit 12 of primary exit ctls).
+                        let exi2 = e::vcpu_vmread(slot, CTL_EXIT) | (1 << 12);
+                        ok &= e::vcpu_vmwrite(slot, CTL_EXIT, exi2);
                         let ent2 = e::vcpu_vmread(slot, CTL_ENTRY) | (1 << 13);
                         ok &= e::vcpu_vmwrite(slot, CTL_ENTRY, ent2);
                         unsafe { MSR_LIST_VA = va as u64; MSR_LIST_PA = pa; }
@@ -721,11 +724,10 @@ pub extern "C" fn _start() -> ! {
                         // the VMCS field, so the slot is the authoritative copy).
                         e::vcpu_vmwrite(slot, 0x6810, val);
                         e::vcpu_setmsrshadow(slot, 0, val);
-                        unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+64+8) as *mut u64, val); } }
                     }
-                    0xc0000102 => { // KERNEL_GS_BASE: update entry-list slot 5.
+                    0xc0000102 => { // KERNEL_GS_BASE: update entry-list slot 4 data.
                         e::vcpu_setmsrshadow(slot, 1, val);
-                        unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+80+8) as *mut u64, val); } }
+                        unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+64+8) as *mut u64, val); } }
                     }
                     0xc0000100 => { // FS_BASE
                         e::vcpu_vmwrite(slot, 0x680e, val);
