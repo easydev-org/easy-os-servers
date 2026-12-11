@@ -1802,7 +1802,25 @@ pub extern "C" fn _start() -> ! {
                     // handler/APIC TPR is ready raises an exception INSIDE the guest that (with no
                     // exception bitmap) becomes #PF -> #DF -> triple fault with no VM-exit we can see.
                     // They drive time from the i8254/LAPIC model instead. Linux keeps the injection.
-                    if unsafe { PVH_MODE } { /* no synthetic IRQ for PVH */ }
+                    // PVH (FreeBSD/NetBSD) timer delivery: only AFTER the guest has a valid IDT,
+                    // has software-enabled the LAPIC (SVR bit8), and left the LVT timer UNMASKED
+                    // (bit16 clear). FreeBSD programs the LAPIC timer as its event timer; without
+                    // delivered ticks its DELAY/idle/callout code spins forever after attach.
+                    // Gating on those exact conditions avoids the earlier pre-IDT injection that
+                    // escalated to a triple fault. Linux always injects (unchanged).
+                    let lapic_svr = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0xF0) as *const u32) };
+                    let lapic_lvt = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x320) as *const u32) };
+                    let pvh_timer_ready = (lapic_svr & (1 << 8)) != 0 && (lapic_lvt & (1 << 16)) == 0;
+                    let guest_idt_ok = e::vcpu_vmread(slot, 0x6818) != 0;
+                    if unsafe { PVH_MODE } {
+                        if guest_if && guest_idt_ok && pvh_timer_ready && dl != 0 {
+                            // TSC-deadline timer armed by the guest: fire its vector when due.
+                            if now.wrapping_sub(dl) < (1u64 << 63) {
+                                e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | wake);
+                                unsafe { TSC_DEADLINE = 0; }
+                            }
+                        }
+                    }
                     else if !guest_if { /* IF=0: do not inject (would be a rejected VM-entry) */ }
                     else {
                     if dl != 0 && now.wrapping_sub(dl) < (1u64 << 63) {
