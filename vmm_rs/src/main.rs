@@ -109,7 +109,7 @@ static mut MSR_LIST_PA: u64 = 0;
 static mut VIRT_BASE: u64 = 0;         // MMIO GPA base (e.g. 0x0A000000)
 static mut DISK_VA: usize = 0;         // host VA of the disk backing region
 static mut DISK_SECTORS: u64 = 0;      // capacity in 512-byte sectors
-static mut VIRT_DEVFEAT: u64 = 1u64<<32;  // VIRTIO_F_VERSION_1 (bit32); low word 0
+static mut VIRT_DEVFEAT: u64 = (1u64<<32) | (1u64<<0);  // VERSION_1 (bit32) + NOTIFY_ON_EMPTY (bit0)
 static mut VIRT_STATUS: u32 = 0;
 static mut VIRT_FSEL: u32 = 0;
 static mut cnt48v: u32 = 0; // device features select (0=low,1=high)
@@ -161,10 +161,6 @@ unsafe fn virtio_mmio_access(rgn_va: usize, off: u64, is_write: bool, size: usiz
         _ => { if is_write { } else { rdval = 0; } }
     }
     if off == 0x044 && is_write { virtio_process_queue(rgn_va); }
-    if unsafe { VIRT_BASE } != 0 && (off == 0x010 || off == 0x014 || off == 0x020 || off == 0x024) && cnt48v <= 40 {
-        cnt48v += 1;
-        e::log(0xDEE0u64|((off&0xffff)<<16)); e::log(0xDEE1u64|((if is_write {1u64} else {0})<<16)); e::log(0xDEE2u64|((val&0xffff)<<16));
-    }
     rdval
 }
 
