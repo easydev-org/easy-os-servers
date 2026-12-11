@@ -98,6 +98,7 @@ unsafe fn wr(dst: usize, v: u64) { core::ptr::write_volatile(dst as *mut u64, v)
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     e::log(UP);
+    // (diagnostic set later after rgn_pa known)
 
     let slot = match e::vcpu_create() {
         Some(s) => s,
@@ -115,6 +116,7 @@ pub extern "C" fn _start() -> ! {
     };
     let rgn_pa = e::region_phys(rgn_slot);
     if rgn_pa == 0 || rgn_pa == u64::MAX { e::log(FAIL | (2 << 16)); e::exit(1); }
+
 
     // Fixed-offset layout within the region.
     // EPT structures live at the TOP of the region (0x7F00000 = 127 MiB), far
