@@ -566,6 +566,14 @@ pub extern "C" fn _start() -> ! {
             e::log(0xDB18u64|((rcx&0xffff)<<16)); e::log(0xDB19u64|(((rcx>>16)&0xffff)<<16)); e::log(0xDB1Au64|(((rcx>>32)&0xffff)<<16));
             let kcg = unsafe { KVMCLOCK_GPA };
             e::log(0xDB1Bu64|((kcg&0xffff)<<16)); e::log(0xDB1Cu64|(((kcg>>16)&0xffff)<<16));
+            // Dump the first 16 bytes of the pvclock struct we maintain.
+            if kcg != 0 && kcg < 0x0fff_0000 {
+                let b0 = unsafe { core::ptr::read_volatile((rgn_va + kcg as usize) as *const u64) };
+                let b1 = unsafe { core::ptr::read_volatile((rgn_va + kcg as usize + 8) as *const u64) };
+                e::log(0xDB20u64|((b0&0xffff)<<16)); e::log(0xDB21u64|(((b0>>16)&0xffff)<<16));
+                e::log(0xDB22u64|(((b0>>32)&0xffff)<<16)); e::log(0xDB23u64|(((b0>>48)&0xffff)<<16));
+                e::log(0xDB24u64|((b1&0xffff)<<16)); e::log(0xDB25u64|(((b1>>16)&0xffff)<<16));
+            }
         }
         if (n <= 6 || (n>=3000 && n<=3010)) { let rp = e::vcpu_vmread(slot,0x681e); e::log(0xC800u64|(((n as u64)&0xffff)<<16)); e::log(0xC801u64|((reason&0xffff)<<16)); e::log(0xC802u64|((rp&0xffff)<<16)); e::log(0xC803u64|(((rp>>16)&0xffff)<<16)); }
         if reason == 0xFFFF || reason == u64::MAX {
