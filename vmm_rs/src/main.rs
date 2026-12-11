@@ -567,6 +567,9 @@ pub extern "C" fn _start() -> ! {
                 if leaf == 1 {
                     c &= !(1u32 << 31); // hypervisor present
                     c &= !(1u32 << 21); // x2APIC
+                    c &= !(1u32 << 17); // PCID: nested VMX + PCID CR3/TLB semantics are
+                                        // fragile; force non-PCID CR3 so context switches
+                                        // do full CR3 reloads (avoids stale per-cpu %gs).
                     // Hide XSAVE(26)/OSXSAVE(27)/AVX(28): without a working XSETBV
                     // mechanism the guest's xstate init is inconsistent and panics in
                     // fpstate_reset. With these masked Linux uses the legacy FPU path.
