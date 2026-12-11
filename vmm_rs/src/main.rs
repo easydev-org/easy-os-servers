@@ -958,20 +958,11 @@ pub extern "C" fn _start() -> ! {
                 break;
             }
             52 => {
-                // Preemption-timer exit.
-                // Timer tick (IDTR-gated): the guest stalls inside hung_task_init because its
-                // jiffies clock never advances (no hardware timer armed yet, and its kthread
-                // creation waits on a timer-driven completion). Deliver IRQ0 (vector 0x20) — but
-                // ONLY once the guest has loaded its IDT (GUEST_IDTR_BASE != 0), so the vector has
-                // a real gate; injecting before that faults/wedges the half-built IDT. Pace it so
-                // the guest isn't flooded.
+                // Preemption-timer exit: deliver the guest's own LAPIC timer interrupt,
+                // which it programmed into the fake LAPIC (LVT timer @0x320, vector in
+                // bits 7:0). Without a real tick the guest's schedule_timeout / hung_task
+                // spins forever. Inject via VM-entry interruption-info (external IRQ).
                 cnt_oth += 1;
-                {
-                    let idtr = e::vcpu_vmread(slot, 0x6818);
-                    if idtr != 0 && idtr != u64::MAX && (cnt_oth % 32) == 0 {
-                        e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | 0x20);
-                    }
-                }
                 {
                     // The guest uses the PIT (IRQ0 -> vector 0x20) for its tick; it does
                     // not program the LAPIC timer (LVT stays 0). Deliver IRQ0 (vector 0x20)
