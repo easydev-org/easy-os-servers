@@ -304,7 +304,7 @@ pub extern "C" fn _start() -> ! {
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
     // Preemption timer: Linux needs it (idle driver ticks); PVH must NOT use it during the
     // 32->64-bit transition (it livelocks the stub: every exit is the timer at the same RIP).
-    let pin = if pvh_early { ctl(0, pin_msr) } else { ctl(1 << 6, pin_msr) };
+    let pin = ctl(1 << 6, pin_msr); // preemption timer ON (PVH needs exits to drive LAPIC/PIT updates)
     let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
     let ent = ctl((1 << 9) | (1 << 15), entry_msr); // IA-32e
 
