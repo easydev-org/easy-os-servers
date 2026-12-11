@@ -514,20 +514,21 @@ pub extern "C" fn _start() -> ! {
     for _ in 0..300000 {
         let reason = e::vcpu_run(slot);
         n += 1;
-        // Log each exit while the guest CS is a user code selector (RPL=3).
-        {
-            let cs = e::vcpu_vmread(slot, 0x0802);
-            if (cs & 3) == 3 && n > 1 {
-                let rip = e::vcpu_vmread(slot, 0x681e);
-                let rsp = e::vcpu_vmread(slot, 0x681c);
-                e::log(0xE500u64|(((n as u64)&0xffff)<<16));
-                e::log(0xE501u64|((reason&0xffff)<<16));
-                e::log(0xE502u64|((rip&0xffff)<<16)); e::log(0xE503u64|(((rip>>16)&0xffff)<<16));
-                e::log(0xE504u64|((rsp&0xffff)<<16)); e::log(0xE505u64|(((rsp>>16)&0xffff)<<16));
-                e::log(0xE506u64|((e::vcpu_exitinfo(slot,0)&0xffff)<<16));
-            }
+        if n == 38200 || n == 38300 || n == 38400 {
+            let cr3 = e::vcpu_vmread(slot, 0x6802);
+            let trb = e::vcpu_vmread(slot, 0x6814);
+            let gsb = e::vcpu_vmread(slot, 0x6810);
+            let cs  = e::vcpu_vmread(slot, 0x0802);
+            let tss_pa = unsafe { gva_to_gpa(rgn_va, cr3, trb) };
+            // rsp0 at TSS+4
+            let r0 = if tss_pa!=u64::MAX && tss_pa!=0 { unsafe { core::ptr::read_volatile((rgn_va + (tss_pa as usize & 0x0fff_ffff) + 4) as *const u64) } } else { 0 };
+            e::log(0xA100u64|(((n as u64)&0xffff)<<16));
+            e::log(0xA101u64|((cs&0xffff)<<16));
+            e::log(0xA102u64|((tss_pa&0xffff)<<16)); e::log(0xA103u64|(((tss_pa>>16)&0xffff)<<16));
+            e::log(0xA104u64|((r0&0xffff)<<16)); e::log(0xA105u64|(((r0>>16)&0xffff)<<16));
+            e::log(0xA106u64|(((r0>>32)&0xffff)<<16)); e::log(0xA107u64|(((r0>>48)&0xffff)<<16));
+            e::log(0xA108u64|((gsb&0xffff)<<16)); e::log(0xA109u64|(((gsb>>32)&0xffff)<<16));
         }
-        if n == 38000 { e::vcpu_vmwrite(slot, 0x4004, (1u64<<14)); } // DIAG: trap #PF from userspace
         if n <= 40 { e::log(0xC700u64 | (((n as u64) & 0xffff) << 16)); e::log(0xC701u64 | ((reason & 0xffff) << 16)); }
         if (n <= 6 || (n>=3000 && n<=3010)) { let rp = e::vcpu_vmread(slot,0x681e); e::log(0xC800u64|(((n as u64)&0xffff)<<16)); e::log(0xC801u64|((reason&0xffff)<<16)); e::log(0xC802u64|((rp&0xffff)<<16)); e::log(0xC803u64|(((rp>>16)&0xffff)<<16)); }
         if reason == 0xFFFF || reason == u64::MAX {
@@ -743,25 +744,6 @@ pub extern "C" fn _start() -> ! {
                 let info = e::vcpu_vmread(slot, 0x4404);
                 let errc = e::vcpu_vmread(slot, 0x4406);
                 let vec = info & 0xff;
-                if vec == 14 {
-                    let cr2 = e::vcpu_vmread(slot, 0x6804);
-                    let cs = e::vcpu_vmread(slot, 0x0802);
-                    let rip2 = e::vcpu_vmread(slot, 0x681e);
-                    let rsp2 = e::vcpu_vmread(slot, 0x681c);
-                    if pf_cnt < 40 {
-                        e::log(0xF500u64|(((n as u64)&0xffff)<<16));
-                        e::log(0xF501u64|((errc&0xffff)<<16));
-                        e::log(0xF502u64|((cs&0xffff)<<16));
-                        e::log(0xF503u64|((cr2&0xffff)<<16)); e::log(0xF504u64|(((cr2>>16)&0xffff)<<16));
-                        e::log(0xF505u64|(((cr2>>32)&0xffff)<<16)); e::log(0xF506u64|(((cr2>>48)&0xffff)<<16));
-                        e::log(0xF507u64|((rip2&0xffff)<<16)); e::log(0xF508u64|(((rip2>>16)&0xffff)<<16));
-                        e::log(0xF509u64|((rsp2&0xffff)<<16)); e::log(0xF50Au64|(((rsp2>>16)&0xffff)<<16));
-                    }
-                    pf_cnt += 1;
-                    e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64|(1u64<<11)|14u64|(3u64<<8));
-                    e::vcpu_vmwrite(slot, 0x4018, errc);
-                    continue;
-                }
                 let rip  = e::vcpu_vmread(slot, 0x681e);
                 let rsp  = e::vcpu_vmread(slot, 0x681c);
                 let cr3  = e::vcpu_vmread(slot, 0x6802);
