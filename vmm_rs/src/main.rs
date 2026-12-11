@@ -946,9 +946,9 @@ pub extern "C" fn _start() -> ! {
                     // Only inject once the guest has finished early IDT/PIC setup and is
                     // into its initcall phase (a high preempt-exit count); injecting during
                     // the decompressor/early-boot corrupts it. Start after ~30k exits.
-                    if n > 6000 && (cnt_oth % 8) == 0 {
-                        e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | 0x20);
-                    }
+                    // Timer injection disabled: the guest's clock advances via its own
+                    // PIT/APIC emulation; injecting IRQ0 from here corrupted early boot.
+                    // (Kept off; see notes.) the STAR fix below is what removed the guard.
                 }
 
                 if cnt_oth % 5000 == 0 {
