@@ -130,6 +130,7 @@ static mut VIRT_QAVAIL: u64 = 0;       // guest physical addr of avail ring
 static mut VIRT_QUED: u64 = 0;         // guest physical addr of used ring
 static mut VIRT_QREADY: u32 = 0;
 static mut VIRT_LAST_AVAIL: u16 = 0;   // last consumed avail idx
+static mut VIRT_REQ_COUNT: u32 = 0;    // total block requests serviced (diagnostic)
 static mut DISK_PA: u64 = 0;           // phys base of the disk region (for EPT mapping)
 
 /// Handle a virtio-mmio register access at offset `off` within the MMIO page. `is_write` +
@@ -304,6 +305,16 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
         }
         let req_type = gread(rgn_va, hdr, 4) as u32;
         let sector   = gread(rgn_va, hdr+8, 8);
+        // DIAG: count + log the first few block requests so we can see whether GEOM is issuing
+        // reads (and of what type) or whether the queue never delivers any.
+        VIRT_REQ_COUNT = VIRT_REQ_COUNT.wrapping_add(1);
+        if VIRT_REQ_COUNT <= 32 {
+            e::log(0xBB00u64 | (((VIRT_REQ_COUNT as u64) & 0xffff) << 16));
+            e::log(0xBB01u64 | ((req_type as u64 & 0xffff) << 16));
+            e::log(0xBB02u64 | ((sector & 0xffff) << 16));
+            e::log(0xBB03u64 | (((sector >> 16) & 0xffff) << 16));
+            e::log(0xBB04u64 | ((datal as u64 & 0xffff) << 16));
+        }
         const VIRTIO_BLK_T_IN: u32 = 0;
         const VIRTIO_BLK_T_OUT: u32 = 1;
         if req_type == VIRTIO_BLK_T_IN {
