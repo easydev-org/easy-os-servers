@@ -885,6 +885,7 @@ pub extern "C" fn _start() -> ! {
     let lapic_off: usize = 0x0FE03000;
     let mut lapic_init_seen: u32 = 0;
     let mut lapic_base_tsc: u64 = 0;
+    let mut lapic_fired: u32 = 0; // periods already delivered (for periodic LVT timer pacing)
     // LAPIC bus frequency used to decrement the current-count register. FreeBSD's clockcalib
     // measures counts-per-timecounter-tick and then builds a wait target = start + ratio*period.
     // If our counter runs far SLOWER than real hardware relative to the TSC timecounter, that
@@ -915,23 +916,47 @@ pub extern "C" fn _start() -> ! {
             let rd = |off: usize| -> u32 { unsafe { core::ptr::read_volatile((rgn_va + lapic_off + off) as *const u32) } };
             let wr = |off: usize, v: u32| { unsafe { core::ptr::write_volatile((rgn_va + lapic_off + off) as *mut u32, v) } };
             let init = rd(0x380);
+            let lvt = rd(0x320);
+            let periodic = (lvt & (1u32 << 17)) != 0;
+            let masked   = (lvt & (1u32 << 16)) != 0;
             if init != lapic_init_seen { lapic_init_seen = init; lapic_base_tsc = read_tsc(); }
             if init != 0 {
                 let now = read_tsc();
                 let elapsed = (now.wrapping_sub(lapic_base_tsc) as u128 * lapic_bus_hz as u128 / host_tsc_hz as u128) as u64;
                 let initv = init as u64;
-                // ONE-SHOT down-counter that AUTO-REARMS at 0. FreeBSD's clockcalib reads
-                // cb_lapic_getcount() = ~current_count and waits until it increases monotonically
-                // to a target (start + delta). count must DECREASE over the measurement window; a
-                // sawtooth that jumps back up makes ~count jump DOWN and the wait never completes.
-                // We keep count decreasing from `init` and, whenever it would reach 0, restart a
-                // fresh full countdown (base=now). With init=0xffff @1MHz that is a 65ms monotonic
-                // stretch — far longer than the ~1ms calibration window — so it always sees a clean
-                // monotonic increase and terminates. (A plain clamp-at-0 would instead stick at 0
-                // forever if base_tsc were stale, so ~count sat at 0xffffffff and couldn't advance.)
-                let count = if elapsed < initv { initv - elapsed } else { 0 };
-                if count == 0 { lapic_base_tsc = now; wr(0x390, init); }
-                else { wr(0x390, count as u32); }
+                if elapsed < initv {
+                    // Counting down: expose the live remaining count so calibration and DELAY()
+                    // (which polls ~count) see it decreasing monotonically.
+                    wr(0x390, (initv - elapsed) as u32);
+                } else {
+                    // Expired. Compute how many periods elapsed (one-shot: exactly the first).
+                    let period = if periodic { initv } else { u64::MAX };
+                    let periods = if periodic { elapsed / initv } else { 1 };
+                    // Reload the counter: periodic -> remainder of the current period; one-shot -> 0.
+                    if periodic {
+                        lapic_base_tsc = lapic_base_tsc
+                            .wrapping_add(((periods * initv) as u128 * host_tsc_hz as u128 / lapic_bus_hz as u128) as u64);
+                        let rem = (now.wrapping_sub(lapic_base_tsc) as u128 * lapic_bus_hz as u128 / host_tsc_hz as u128) as u64;
+                        wr(0x390, if rem < initv { (initv - rem) as u32 } else { init as u32 });
+                    } else {
+                        wr(0x390, 0);
+                    }
+                    // Deliver the LVT timer vector, honoring the LAPIC enable + mask + guest IF +
+                    // a valid IDT. Fire ONCE per elapsed period (tracked by lapic_fired up to the
+                    // current period count) so a periodic timer ticks instead of storming.
+                    let svr = rd(0xF0);
+                    let vec = (lvt & 0xff) as u64;
+                    let guest_if = (e::vcpu_vmread(slot, 0x6820) & (1<<9)) != 0;
+                    let idt_ok = e::vcpu_vmread(slot, 0x6818) != 0;
+                    let should_fire = !masked && (svr & (1 << 8)) != 0 && guest_if && idt_ok
+                        && vec >= 0x20 && vec < 0xff
+                        && (periodic || lapic_fired == 0);
+                    if should_fire {
+                        e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | vec);
+                        lapic_fired = periods as u32;
+                    }
+                    let _ = period;
+                }
             }
         }
         // Reload the VMX preemption timer before EVERY entry: it is a one-shot that fires once
