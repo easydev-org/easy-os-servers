@@ -1268,6 +1268,22 @@ pub extern "C" fn _start() -> ! {
                     e::log(0xE114u64|((e2&0xffff)<<16)); e::log(0xE115u64|(((e2>>16)&0xffff)<<16));
                     e::log(0xE116u64|((i4<<16))); e::log(0xE117u64|((i3<<16))); e::log(0xE118u64|((i2<<16)));
                 }
+                // Dump the last 8 exits (reason+rip) leading to the triple fault, plus EFER.
+                {
+                    let efer = e::vcpu_vmread(slot, 0x2806);
+                    e::log(0xE120u64|((efer&0xffff)<<16)); e::log(0xE121u64|(((efer>>16)&0xffff)<<16));
+                    let entc = e::vcpu_vmread(slot, CTL_ENTRY);
+                    e::log(0xE122u64|((entc&0xffff)<<16));
+                    for kk in 0..8u64 {
+                        let idx = (ring_i + RING - 8 + kk as usize) % RING;
+                        let r = ring[idx];
+                        e::log(0xE130u64|((kk<<16)));
+                        e::log(0xE131u64|((r[1]&0xffff)<<16));                    // reason
+                        e::log(0xE132u64|((r[3]&0xffff)<<16));                    // rip lo
+                        e::log(0xE133u64|(((r[3]>>16)&0xffff)<<16));
+                        e::log(0xE134u64|(((r[3]>>32)&0xffff)<<16));
+                    }
+                }
                 break;
             }
             0 => {
