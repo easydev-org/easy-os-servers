@@ -215,7 +215,8 @@ unsafe fn handle_mmio_mov(rgn_va: usize, slot: usize, cr3: u64, rip: u64, gpa: u
     let off = gpa - VIRT_BASE;
     if is_write {
         let v = if is_imm {
-            if size == 1 { b1 as u64 } else { gread(rgn_va, rip+2, 4) }
+            let imm_off = modrm_len(b1); // opcode+modrm[+sib+disp]
+            if size == 1 { gread(rgn_va, rip + imm_off as u64, 1) } else { gread(rgn_va, rip + imm_off as u64, 4) }
         } else {
             e::vcpu_getgpr(slot, reg_field as u64) & (if size==1 {0xff} else if size==8 {!0u64} else {0xffff_ffff})
         };
