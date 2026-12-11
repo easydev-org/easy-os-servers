@@ -514,7 +514,7 @@ pub extern "C" fn _start() -> ! {
     for _ in 0..300000 {
         let reason = e::vcpu_run(slot);
         n += 1;
-        if n == 38200 || n == 38300 || n == 38400 {
+        if n>=40000 && n<=47000 && n%500==0 {
             let cr3 = e::vcpu_vmread(slot, 0x6802);
             let trb = e::vcpu_vmread(slot, 0x6814);
             let gsb = e::vcpu_vmread(slot, 0x6810);
@@ -528,6 +528,17 @@ pub extern "C" fn _start() -> ! {
             e::log(0xA104u64|((r0&0xffff)<<16)); e::log(0xA105u64|(((r0>>16)&0xffff)<<16));
             e::log(0xA106u64|(((r0>>32)&0xffff)<<16)); e::log(0xA107u64|(((r0>>48)&0xffff)<<16));
             e::log(0xA108u64|((gsb&0xffff)<<16)); e::log(0xA109u64|(((gsb>>32)&0xffff)<<16));
+            let gpa = unsafe { gva_to_gpa(rgn_va, cr3, gsb) };
+            e::log(0xA10Au64|((gpa&0xffff)<<16)); e::log(0xA10Bu64|(((gpa>>16)&0xffff)<<16));
+            e::log(0xA10Cu64|(((gpa>>32)&0xffff)<<16));
+            // read pcpu_hot.current_task(0) + top_of_stack(8) if GPA in range
+            if gpa!=u64::MAX && gpa < 0x1000_0000 {
+                let tos = unsafe { core::ptr::read_volatile((rgn_va + gpa as usize + 8) as *const u64) };
+                let cur = unsafe { core::ptr::read_volatile((rgn_va + gpa as usize) as *const u64) };
+                e::log(0xA10Du64|((cur&0xffff)<<16)); e::log(0xA10Eu64|(((cur>>32)&0xffff)<<16));
+                e::log(0xA10Fu64|((tos&0xffff)<<16)); e::log(0xA110u64|(((tos>>16)&0xffff)<<16));
+                e::log(0xA111u64|(((tos>>32)&0xffff)<<16)); e::log(0xA112u64|(((tos>>48)&0xffff)<<16));
+            }
         }
         if n <= 40 { e::log(0xC700u64 | (((n as u64) & 0xffff) << 16)); e::log(0xC701u64 | ((reason & 0xffff) << 16)); }
         if (n <= 6 || (n>=3000 && n<=3010)) { let rp = e::vcpu_vmread(slot,0x681e); e::log(0xC800u64|(((n as u64)&0xffff)<<16)); e::log(0xC801u64|((reason&0xffff)<<16)); e::log(0xC802u64|((rp&0xffff)<<16)); e::log(0xC803u64|(((rp>>16)&0xffff)<<16)); }
