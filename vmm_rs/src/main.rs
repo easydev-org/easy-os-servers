@@ -409,7 +409,9 @@ pub extern "C" fn _start() -> ! {
     // The kernel stages the ELF entry at GPA 0x1000 and sets byte 0x1008 = 1 to select
     // 32-bit protected mode (PVH, no paging, no long mode). This is the x86/HVM direct-boot
     // ABI NetBSD/FreeBSD microvm kernels use: EBX=start_info, flat 32-bit CS/DS.
-    let pvh32 = unsafe { core::ptr::read_volatile((rgn_va + 0x1008usize) as *const u8) } == 1;
+    let mode_byte = unsafe { core::ptr::read_volatile((rgn_va + 0x1008usize) as *const u8) };
+    e::log(0xDE62u64 | ((mode_byte as u64) << 16));
+    let pvh32 = mode_byte == 1;
     if pvh32 {
         let si = unsafe { core::ptr::read_volatile((rgn_va + 0x1010usize) as *const u64) };
         // CR0 = PE|NE (no PG). CR4 = VMXE only (no PAE). EFER = 0 (no LME/LMA).
