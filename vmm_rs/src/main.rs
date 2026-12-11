@@ -369,6 +369,13 @@ pub extern "C" fn _start() -> ! {
             e::log(0xDEA0u64 | ((vb & 0xffff) << 16));
             e::log(0xDEA1u64 | (((vb>>16) & 0xffff) << 16));
             e::log(0xDEA2u64 | ((sec & 0xffff) << 16));
+            // Seed the virtio config capacity (offsets 0x100/0x104) in the RW backing page so
+            // virtio_blk_probe's capacity read succeeds (else probe fails -2/ENOENT).
+            const L_SCRATCH_V: usize = 0x0FE07000;
+            unsafe {
+                core::ptr::write_volatile((rgn_va + L_SCRATCH_V + 0x100) as *mut u32, (sec & 0xffff_ffff) as u32);
+                core::ptr::write_volatile((rgn_va + L_SCRATCH_V + 0x104) as *mut u32, ((sec >> 32) & 0xffff_ffff) as u32);
+            }
             e::log(0xDEA3u64 | (((DISK_VA as u64) & 0xffff) << 16));
                 e::log(0xDEA6u64 | ((((DISK_VA as u64)>>16) & 0xffff) << 16));
                 e::log(0xDEA7u64 | ((((DISK_VA as u64)>>32) & 0xffff) << 16));
