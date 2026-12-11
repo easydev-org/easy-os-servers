@@ -906,7 +906,14 @@ pub extern "C" fn _start() -> ! {
         n += 1;
         // Poll the virtio backing-page queue every exit: writes (queue addresses, avail idx, notify)
         // land in the RW backing page without trapping, so service them here each iteration.
-        if unsafe { VIRT_BASE } != 0 { unsafe { virtio_process_queue(rgn_va); } }
+        if unsafe { VIRT_BASE } != 0 {
+            unsafe {
+                static mut LASTST: u32 = 0xFFFF; static mut STLOG: u32 = 0;
+                let st = core::ptr::read_volatile((rgn_va + 0x0FE07000 + 0x050) as *const u32);
+                if st != LASTST && STLOG < 20 { LASTST = st; STLOG += 1; e::log(0xDEF0u64|((st as u64 & 0xffff)<<16)); let qr=core::ptr::read_volatile((rgn_va+0x0FE07000+0x038) as *const u32); e::log(0xDEF1u64|((qr as u64&0xffff)<<16)); }
+                virtio_process_queue(rgn_va);
+            }
+        }
         unsafe { if KVMCLOCK_ON && (n % 8 == 0) { update_kvmclock(rgn_va, KVMCLOCK_GPA); } }
         let _ = kc_tick; kc_tick = kc_tick.wrapping_add(1);
         if n % 2000 == 0 {
