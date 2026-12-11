@@ -863,11 +863,15 @@ pub extern "C" fn _start() -> ! {
         let base = rgn_va + gpa as usize;
         let w32 = |o: usize, v: u32| core::ptr::write_volatile((base+o) as *mut u32, v);
         let w64 = |o: usize, v: u64| core::ptr::write_volatile((base+o) as *mut u64, v);
-        // Stable (even) version = 0, fields fixed. tsc_timestamp=0 so system_time = full TSC
-        // since power-on; the guest computes ns = (tsc - 0) * mul >> 32. No seqlock toggling avoids
-        // a read/write race with the guest's pvclock reader.
+        // pvclock contract (KVM): guest computes
+        //   delta = (tsc - tsc_timestamp) [shifted]
+        //   ns    = system_time + (delta * tsc_to_system_mul >> 32)
+        // With tsc_timestamp=0 and system_time=0, ns = tsc * mul >> 32 (ns since boot), which is
+        // exactly what a 1 GHz-quality clocksource needs. system_time must be 0 here (NOT raw TSC
+        // ticks — that would add ticks-worth of ns on top of the delta and skew the clock ~3.9x).
+        let _ = tsc;
         w64(8, 0);                   // tsc_timestamp = 0
-        w64(16, tsc);                // system_time (raw TSC ticks)
+        w64(16, 0);                  // system_time (ns at tsc_timestamp=0) = 0
         w32(24, mul);                // tsc_to_system_mul
         core::ptr::write_volatile((base+28) as *mut u8, 0u8); // tsc_shift = 0
         core::ptr::write_volatile((base+29) as *mut u8, 0u8); // flags = 0
@@ -1123,25 +1127,33 @@ pub extern "C" fn _start() -> ! {
                 // FreeBSD/NetBSD guests probe for it (leaf 0x40000000..0x4000feff) and take the
                 // Xen/PVH path; a KVM signature made FreeBSD fall through to a broken branch
                 // (jump to 0). Linux doesn't care (it uses its own boot_params path).
+                // Hypervisor CPUID leaf. The verified direct-KVM boot of this exact FreeBSD
+                // kernel presents the KVM signature and FreeBSD then uses kvmclock (1 GHz,
+                // quality 975) as its primary timecounter -> correct TSC/LAPIC calibration ->
+                // reaches login. Without any hypervisor, FreeBSD's TSC calibration fails in our
+                // emulation and clockcalib spins forever. So for PVH guests we present KVM +
+                // kvmclock (bit0 = CLOCKSOURCE, bit1 = CLOCKSOURCE2) exactly like qemu. Linux
+                // keeps the no-signature leaf (it uses its own boot path and is already green).
                 if leaf == 0x4000_0000 {
-                    // No hypervisor signature: plain PVH guests (FreeBSD/NetBSD via start_info)
-                    // must NOT think they are on Xen, or they take the Xen-PV path (hypercalls /
-                    // a different early pmap) and fault. easyemu boots them without one too.
-                    a = 0; b = 0; c = 0; d = 0;
+                    if unsafe { PVH_MODE } {
+                        a = 0x4000_0001;                     // max hypervisor leaf
+                        b = 0x4b4d_564b;                     // "KVMK"
+                        c = 0x564b_4d56;                     // "VMKV"
+                        d = 0x0000_004d;                     // "M"
+                    } else {
+                        a = 0; b = 0; c = 0; d = 0;
+                    }
                 }
                 if leaf == 0x4000_0001 {
-                    if unsafe { PVH_MODE } { a = 0x0004_0011; } else { a = 0; } // Xen 4.17 only for PVH
+                    if unsafe { PVH_MODE } {
+                        a = 0x3; // KVM_FEATURE_CLOCKSOURCE | KVM_FEATURE_CLOCKSOURCE2 (kvmclock)
+                    } else { a = 0; }
                     b = 0; c = 0; d = 0;
                 }
-                // Xen leaves used by early PVH: 0x40000002 (extra), 0x40000003 (features).
-                if leaf == 0x4000_0002 {
-                    a = 0x0000_0005; // major=0, minor=5
-                    b = 0; c = 0; d = 0;
-                }
-                if leaf == 0x4000_0003 {
-                    // XEN_CPUID_FEAT flags: report a modest feature set (PV, timers).
-                    a = 0; b = 0; c = 0; d = 0;
-                }
+                // Xen leaves are NOT presented (FreeBSD must not take a Xen hypercall path; it
+                // boots as native PVH via hvm_start_info and only uses KVM for timekeeping).
+                if leaf == 0x4000_0002 { a = 0; b = 0; c = 0; d = 0; }
+                if leaf == 0x4000_0003 { a = 0; b = 0; c = 0; d = 0; }
                 e::vcpu_setgpr(slot, RAX, a as u64);
                 e::vcpu_setgpr(slot, RBX, b as u64);
                 e::vcpu_setgpr(slot, RCX, c as u64);
