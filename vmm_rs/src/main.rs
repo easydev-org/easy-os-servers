@@ -1081,6 +1081,8 @@ pub extern "C" fn _start() -> ! {
                     let lb = rgn_va + 0x0FE03000;
                     let rd = |o: usize| unsafe { core::ptr::read_volatile((lb+o) as *const u32) };
                     e::log(0xDB30u64|(((n as u64)&0xffff)<<16));
+                    e::log(0xDB37u64|((rd(0x20) as u64 & 0xffff)<<16));   // APIC ID
+                    e::log(0xDB38u64|((rd(0x30) as u64 & 0xffff)<<16));   // version
                     e::log(0xDB31u64|((rd(0x320) as u64 & 0xffff)<<16));   // LVT timer
                     e::log(0xDB32u64|((rd(0x380) as u64 & 0xffff)<<16));   // initial count
                     e::log(0xDB33u64|((rd(0x390) as u64 & 0xffff)<<16));   // current count
