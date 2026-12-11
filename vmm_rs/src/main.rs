@@ -596,6 +596,10 @@ pub extern "C" fn _start() -> ! {
                         e::vcpu_vmwrite(slot, 0x680e, val);
                         e::vcpu_setmsrshadow(slot, 2, val);
                     }
+                    0xc0000081 => { e::vcpu_setmsrshadow(slot, 3, val); } // STAR
+                    0xc0000082 => { e::vcpu_setmsrshadow(slot, 4, val); } // LSTAR (syscall entry)
+                    0xc0000083 => { e::vcpu_setmsrshadow(slot, 5, val); } // CSTAR
+                    0xc0000084 => { e::vcpu_setmsrshadow(slot, 6, val); } // FMASK
                     _ => {
                         // Other MSRs: emulate read-back only (writing host MSRs from a
                         // guest is unsafe and usually wrong). Store nothing for now.
