@@ -840,8 +840,18 @@ pub extern "C" fn _start() -> ! {
                     e::log((0xDF40u64 + i as u64) | (((w >> 32) & 0xffff) << 16));
                     e::log((0xDF60u64 + i as u64) | (((w >> 48) & 0xffff) << 16));
                 }
-                hlt = true;
-                break;
+                // HLT = guest idle (no work until an interrupt). Do NOT stop the VM: a real CPU
+                // halts until an interrupt wakes it. Inject the LAPIC timer vector (LVT, 0xec if
+                // armed; else the PIT/IRQ0) so the guest wakes, runs its tick handler, and either
+                // does work or HLTs again. This is what lets an idle guest make progress.
+                {
+                    let lvt = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x320) as *const u32) };
+                    let vec = (lvt & 0xff) as u64;
+                    let wake = if vec >= 0x20 && vec < 0xff { vec } else { 0x20 };
+                    e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | wake);
+                }
+                hlt = true; // record that we hit idle, but keep running
+                // do NOT break: continue the loop so the injected interrupt is delivered
             }
             2 => { // triple fault
                 let cr3 = e::vcpu_vmread(slot, 0x6802);
