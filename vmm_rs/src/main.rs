@@ -771,9 +771,12 @@ pub extern "C" fn _start() -> ! {
             31 => {
                 let msr = e::vcpu_getgpr(slot, RCX) as u32;
                 let val = match msr {
-                    0x10 => { // TSC: return an advancing counter so delay/time loops progress
-                        tsc_base = tsc_base.wrapping_add(1000);
-                        tsc_base
+                    0x10 => { // TSC: return the REAL host TSC (rdtsc). It advances at the true
+                        // ~2.9 GHz rate, so a guest that reads TSC via RDMSR 0x10 (FreeBSD's
+                        // early TSC setup) calibrates correctly instead of deriving "110 MHz".
+                        let lo: u32; let hi: u32;
+                        unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
+                        ((hi as u64) << 32) | lo as u64
                     }
                     0x1b => { // IA32_APIC_BASE: report xAPIC enabled at 0xFEE00000
                         e::log(0xDB51u64|(((n as u64)&0xffff)<<16));
