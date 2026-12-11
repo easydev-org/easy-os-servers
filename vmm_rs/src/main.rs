@@ -123,6 +123,8 @@ static mut VIRT_STATUS: u32 = 0;
 static mut VIRT_FSEL: u32 = 0;
 static mut cnt48v: u32 = 0; // device features select (0=low,1=high)
 static mut VIRT_QNUM_MAX: u32 = 0;
+static mut VIRT_QSEL: u32 = 0;   // QueueSel (register 0x030)
+static mut VIRT_QNUM: u32 = 0;   // QueueNum (register 0x038)
 static mut VIRT_QDESC: u64 = 0;        // guest physical addr of descriptor table
 static mut VIRT_QAVAIL: u64 = 0;       // guest physical addr of avail ring
 static mut VIRT_QUED: u64 = 0;         // guest physical addr of used ring
@@ -149,27 +151,32 @@ unsafe fn virtio_mmio_access(rgn_va: usize, off: u64, is_write: bool, size: usiz
             if is_write { /* accept any */ }
         }
         0x024 => { if is_write { /* sel */ } }
-        0x030 => { if is_write { VIRT_QNUM_MAX = val as u32; } else { rdval = VIRT_QNUM_MAX as u64; } } // QueueNumMax/QueueNum
-        0x038 => { if is_write { VIRT_QREADY = (val & 1) as u32; } } // QueueReady
-        0x044 => { rdval = 0; } // QueueNotify not readable
-        0x050 => { if is_write { VIRT_STATUS = val as u32; } else { rdval = VIRT_STATUS as u64; } } // Status
+        // --- virtio-mmio v2 register map (SDM: virtio spec 1.x §4.2.2) ---
+        0x030 => { if is_write { VIRT_QSEL = (val & 0xffff_ffff) as u32; } else { rdval = VIRT_QSEL as u64; } } // QueueSel
+        0x034 => { // QueueNumMax (RO)
+            rdval = if VIRT_QSEL == 0 { VIRT_QNUM_MAX as u64 } else { 0 };
+        }
+        0x038 => { // QueueNum (RW)
+            if is_write { VIRT_QNUM = (val & 0xffff_ffff) as u32; } else { rdval = VIRT_QNUM as u64; }
+        }
+        0x03c => { /* QueueAlign (legacy) / reserved */ }
+        0x040 => { /* QueuePFN (legacy) / reserved */ }
+        0x044 => { if is_write { VIRT_QREADY = (val & 1) as u32; } else { rdval = VIRT_QREADY as u64; } } // QueueReady
+        0x050 => { if is_write { virtio_process_queue(rgn_va); } } // QueueNotify
         0x060 => { rdval = 1; } // InterruptStatus
         0x064 => { if is_write {} } // InterruptACK
-        0x070 => { rdval = VIRT_STATUS as u64; } // Status (high)
+        0x070 => { if is_write { VIRT_STATUS = val as u32; } else { rdval = VIRT_STATUS as u64; } } // Status
         0x080 => { if is_write { VIRT_QDESC = val; } else { rdval = VIRT_QDESC; } } // QueueDescLow
         0x084 => { if is_write { VIRT_QDESC = (VIRT_QDESC & 0xffff_ffff) | (val<<32); } } // QueueDescHigh
-        0x090 => { if is_write { VIRT_QAVAIL = val; } else { rdval = VIRT_QAVAIL; } }
-        0x094 => { if is_write { VIRT_QAVAIL = (VIRT_QAVAIL & 0xffff_ffff) | (val<<32); } }
-        0x0a0 => { if is_write { VIRT_QUED = val; } else { rdval = VIRT_QUED; } }
-        0x0a4 => { if is_write { VIRT_QUED = (VIRT_QUED & 0xffff_ffff) | (val<<32); } }
+        0x090 => { if is_write { VIRT_QAVAIL = val; } else { rdval = VIRT_QAVAIL; } } // QueueDriver (avail) Low
+        0x094 => { if is_write { VIRT_QAVAIL = (VIRT_QAVAIL & 0xffff_ffff) | (val<<32); } } // QueueDriver High
+        0x0a0 => { if is_write { VIRT_QUED = val; } else { rdval = VIRT_QUED; } } // QueueDevice (used) Low
+        0x0a4 => { if is_write { VIRT_QUED = (VIRT_QUED & 0xffff_ffff) | (val<<32); } } // QueueDevice High
+        0x0fc => { rdval = 0; } // ConfigGeneration
         0x100 => { rdval = (DISK_SECTORS >= 1) as u64; } // Config: capacity low (sectors)
         0x104 => { rdval = (DISK_SECTORS >> 32) & 0xffff_ffff; }
-        0x044 => { // QueueNotify write -> kick processing
-            if is_write { virtio_process_queue(rgn_va); }
-        }
         _ => { if is_write { } else { rdval = 0; } }
     }
-    if off == 0x044 && is_write { virtio_process_queue(rgn_va); }
     rdval
 }
 
@@ -263,13 +270,13 @@ unsafe fn gwrite(rgn_va: usize, gpa: u64, n: usize, val: u64) {
 unsafe fn virtio_process_queue(rgn_va: usize) {
     // Queue state is written by the guest directly into the RW backing page (L_SCRATCH_V); read it
     // from there (the globals are not updated because writes don't trap). Layout (virtio-mmio v2):
-    //   0x030 QueueNumMax(RO)/QueueNum   0x038 QueueReady   0x080/0x084 QueueDesc  0x090/0x094 QueueAvail
-    //   0x0a0/0x0a4 QueueUsed
+    //   0x038 QueueNum   0x044 QueueReady   0x080/0x084 QueueDesc   0x090/0x094 QueueDriver(avail)
+    //   0x0a0/0x0a4 QueueDevice(used)
     const L_SCRATCH_V: usize = 0x0FE07000;
     let b = rgn_va + L_SCRATCH_V;
     let r32 = |off: usize| core::ptr::read_volatile((b + off) as *const u32) as u64;
-    let qnum = r32(0x030) as u32;
-    if qnum == 0 || (r32(0x038) & 1) == 0 { return; }
+    let qnum = r32(0x038) as u32;
+    if qnum == 0 || (r32(0x044) & 1) == 0 { return; }
     let qdesc = r32(0x080) | (r32(0x084) << 32);
     let avail = r32(0x090) | (r32(0x094) << 32);
     let used  = r32(0x0a0) | (r32(0x0a4) << 32);
@@ -495,7 +502,7 @@ pub extern "C" fn _start() -> ! {
                 ws(0x004, 2);          // version 2
                 ws(0x008, 2);          // device id 2 (block)
                 ws(0x00c, 0x45415359); // vendor 'EASY'
-                ws(0x030, 256);        // QueueNumMax = 256 (virtio-mmio v2; guest then sets QueueNum)
+                ws(0x034, 256);        // QueueNumMax = 256 (virtio-mmio v2; guest then writes QueueNum @0x038)
                 // DeviceFeatures low AND high both report VERSION_1 so either sel read sees it:
                 // low word bit31? can't hold bit32. Instead report high word = 1 (VERSION_1) and ALSO
                 // make low word = 1. Linux combines hi<<32|lo; but it reads a SINGLE 0x010 dword per
