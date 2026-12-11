@@ -274,6 +274,38 @@ pub extern "C" fn _start() -> ! {
     ok &= e::vcpu_vmwrite(slot, CTL_PRIMARY, pri as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_SECONDARY, sec as u64);
     ok &= e::vcpu_vmwrite(slot, CTL_EXIT, exi as u64);
+    // ---- VMCS entry-MSR-load list for guest syscall MSRs (STAR/LSTAR/CSTAR/FMASK) ----
+    // Placed in a DEDICATED untyped frame (NOT in the EPT-mapped region, so the
+    // guest cannot touch it and it never overlaps EPT tables). Hardware loads the
+    // guest's values on VM-entry -> the guest's `syscall` jumps to its OWN entry
+    // with ZERO per-exit software cost and no contamination of easyos's host MSRs.
+    {
+        // 4 list entries * 16 bytes = 64 bytes fit in one page.
+        if let Some(ut) = e::untyped_create(1) {
+            if let Some(fr) = e::untyped_retype_frame(ut, 0) {
+                if let Some(va) = e::map_frame(fr) {
+                    let pa = e::shared_phys(fr);
+                    if pa != 0 && pa != u64::MAX {
+                        let msrs: [u32;4] = [0xc0000081, 0xc0000082, 0xc0000083, 0xc0000084];
+                        for (i,&m) in msrs.iter().enumerate() {
+                            let e0 = va + i*16;
+                            unsafe {
+                                core::ptr::write_unaligned(e0 as *mut u32, m);
+                                core::ptr::write_unaligned((e0+4) as *mut u32, 0);
+                                core::ptr::write_unaligned((e0+8) as *mut u64, 0); // filled after guest WRMSR
+                            }
+                        }
+                        ok &= e::vcpu_vmwrite(slot, 0x401a, 4);      // ENTRY_MSR_LOAD_COUNT
+                        ok &= e::vcpu_vmwrite(slot, 0x401c, pa);     // ENTRY_MSR_LOAD_ADDR (host phys)
+                        let ent2 = e::vcpu_vmread(slot, CTL_ENTRY) | (1 << 13);
+                        ok &= e::vcpu_vmwrite(slot, CTL_ENTRY, ent2);
+                        unsafe { MSR_LIST_VA = va as u64; MSR_LIST_PA = pa; }
+                        e::log(0xDE40u64 | (((pa & 0xffff)) << 16));
+                    }
+                }
+            }
+        }
+    }
     ok &= e::vcpu_vmwrite(slot, CTL_ENTRY, ent as u64);
     // EPTP: EPT PML4 physical | (WB memory type 6) | (walk length 3) = bits 3-5=3.
     let eptp = (rgn_pa + EPT_PML4 as u64) | (3 << 3) | (6 << 0);
@@ -599,14 +631,10 @@ pub extern "C" fn _start() -> ! {
                     }
                     // syscall MSRs: the guest owns the hardware ones (easyos userland
                     // enters via int 0x80, not syscall, so host LSTAR/STAR are unused).
-                    // syscall MSRs: easyos userland uses int 0x80 (not `syscall`), so
-                    // the host STAR/LSTAR/CSTAR/FMASK are free for the guest to own.
-                    // Write the hardware MSR on the guest's WRMSR so its `syscall`
-                    // jumps to ITS OWN entry. No per-exit cost, no list page.
-                    0xc0000081 => { e::msr_write(0xc0000081, val); e::vcpu_setmsrshadow(slot, 3, val); } // STAR
-                    0xc0000082 => { e::msr_write(0xc0000082, val); e::vcpu_setmsrshadow(slot, 4, val); } // LSTAR
-                    0xc0000083 => { e::msr_write(0xc0000083, val); e::vcpu_setmsrshadow(slot, 5, val); } // CSTAR
-                    0xc0000084 => { e::msr_write(0xc0000084, val); e::vcpu_setmsrshadow(slot, 6, val); } // FMASK
+                    0xc0000081 => { e::vcpu_setmsrshadow(slot, 3, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+0+8) as *mut u64, val); } } } // STAR
+                    0xc0000082 => { e::vcpu_setmsrshadow(slot, 4, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+16+8) as *mut u64, val); } } } // LSTAR
+                    0xc0000083 => { e::vcpu_setmsrshadow(slot, 5, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+32+8) as *mut u64, val); } } } // CSTAR
+                    0xc0000084 => { e::vcpu_setmsrshadow(slot, 6, val); unsafe { if MSR_LIST_VA!=0 { core::ptr::write_unaligned((MSR_LIST_VA+48+8) as *mut u64, val); } } } // FMASK
                     _ => {
                         // Other MSRs: emulate read-back only (writing host MSRs from a
                         // guest is unsafe and usually wrong). Store nothing for now.
