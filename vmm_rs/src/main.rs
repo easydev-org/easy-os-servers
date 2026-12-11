@@ -860,14 +860,6 @@ pub extern "C" fn _start() -> ! {
             ring_i = (ring_i + 1) % RING;
         }
         if n <= 40 { e::log(0xC700u64 | (((n as u64) & 0xffff) << 16)); e::log(0xC701u64 | ((reason & 0xffff) << 16)); }
-        if n >= 420 && n <= 500 {
-            let rp0 = e::vcpu_vmread(slot, 0x681e);
-            let cr0l = e::vcpu_vmread(slot, 0x6800);
-            e::log(0xCC00u64 | (((n as u64)&0xffff)<<16));
-            e::log(0xCC01u64 | ((reason & 0xffff)<<16));
-            e::log(0xCC02u64 | ((rp0 & 0xffff)<<16)); e::log(0xCC03u64 | (((rp0>>16)&0xffff)<<16));
-            e::log(0xCC04u64 | ((cr0l & 0xffff)<<16));
-        }
         // DIAG: once kvmclock is live and the guest is spinning (likely srcu), sample RFLAGS.IF +
         // IDTR/GDTR + guest RIP so we can tell whether interrupts are even enabled to be delivered.
         if n % 2000 == 0 && n > 3000 {
@@ -1181,20 +1173,6 @@ pub extern "C" fn _start() -> ! {
                 let rip = e::vcpu_vmread(slot, 0x681e);
                 // Walk the guest's own 4-level tables for the fault RIP VA (using cr3) to see if the
                 // page is present. rip here = 0xffff80941fbc (note only 32 high bits set).
-                {
-                    let c = cr3 & !0xfffu64;
-                    let va = rip;
-                    let r = |g: u64| -> u64 { unsafe { core::ptr::read_volatile((rgn_va + (g as usize & 0x0fff_ffff)) as *const u64) } };
-                    let i4=((va>>39)&0x1ff) as u64; let i3=((va>>30)&0x1ff) as u64;
-                    let i2=((va>>21)&0x1ff) as u64; let i1=((va>>12)&0x1ff) as u64;
-                    let e4=r(c+i4*8);
-                    let e3=if e4&1!=0 {r((e4&0xf_ffff_ffff_f000)+i3*8)}else{0};
-                    let e2=if e3&1!=0&&e3&0x80==0 {r((e3&0xf_ffff_ffff_f000)+i2*8)}else{0};
-                    let e1=if e2&1!=0&&e2&0x80==0 {r((e2&0xf_ffff_ffff_f000)+i1*8)}else{0};
-                    e::log(0xCC20u64|((e4&0xffff)<<16)); e::log(0xCC21u64|(((e4>>16)&0xffff)<<16));
-                    e::log(0xCC22u64|((e3&0xffff)<<16)); e::log(0xCC23u64|((e2&0xffff)<<16)); e::log(0xCC24u64|((e1&0xffff)<<16));
-                    e::log(0xCC25u64|((e2&0x80)<<9)); // 2M PS bit
-                }
                 e::log(0xDE91u64 | (((n as u64) & 0xffff) << 16));
                 e::log(0xE100u64 | ((cr3 & 0xffff) << 16)); e::log(0xE101 | (((cr3>>16)&0xffff)<<16)); e::log(0xE102 | (((cr3>>32)&0xffff)<<16));
                 e::log(0xE103u64 | ((cr0 & 0xffff) << 16));
