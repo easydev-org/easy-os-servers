@@ -405,6 +405,30 @@ pub extern "C" fn _start() -> ! {
     // EFER: LME=1 and LMA=1. With the "IA-32e mode guest" entry control set, the
     // guest-state EFER.LMA must be 1 (SDM 26.3.1.4) — LMA=0 is invalid guest state.
     ok &= e::vcpu_vmwrite(slot, 0x2806, (1u64<<8)|(1u64<<10)); // LME|LMA
+    // ---- PVH (32-bit protected mode) boot for BSD/ELF kernels ----
+    // The kernel stages the ELF entry at GPA 0x1000 and sets byte 0x1008 = 1 to select
+    // 32-bit protected mode (PVH, no paging, no long mode). This is the x86/HVM direct-boot
+    // ABI NetBSD/FreeBSD microvm kernels use: EBX=start_info, flat 32-bit CS/DS.
+    let pvh32 = unsafe { core::ptr::read_volatile((rgn_va + 0x1008usize) as *const u8) } == 1;
+    if pvh32 {
+        let si = unsafe { core::ptr::read_volatile((rgn_va + 0x1010usize) as *const u64) };
+        // CR0 = PE|NE (no PG). CR4 = VMXE only (no PAE). EFER = 0 (no LME/LMA).
+        ok &= e::vcpu_vmwrite(slot, GUEST_CR0, 0x21);
+        ok &= e::vcpu_vmwrite(slot, GUEST_CR4, 1u64 << 13);
+        ok &= e::vcpu_vmwrite(slot, 0x2806, 0); // EFER = 0
+        // 32-bit code segment: L=0, D/B=1, G=1, present, type 0xB. AR = 0xC09B.
+        ok &= e::vcpu_vmwrite(slot, GUEST_CS_AR, 0xC09Bu64);
+        ok &= e::vcpu_vmwrite(slot, GUEST_CS_LIMIT, 0xFFFF_FFFF);
+        // Entry control: clear IA-32e mode (bit9).
+        let ent2 = e::vcpu_vmread(slot, CTL_ENTRY) & !(1u64 << 9);
+        ok &= e::vcpu_vmwrite(slot, CTL_ENTRY, ent2);
+        // EBX = start_info (PVH contract); RIP = ELF entry.
+        let entry = unsafe { core::ptr::read_volatile((rgn_va + 0x1000usize) as *const u64) };
+        ok &= e::vcpu_vmwrite(slot, GUEST_RIP, entry & 0xffff_ffff);
+        e::vcpu_setgpr(slot, 3, si); // RBX = start_info
+        e::log(0xDE60u64 | ((entry & 0xffff) << 16));
+        e::log(0xDE61u64 | ((si & 0xffff) << 16));
+    }
     // GUEST_IA32_PAT: the architectural default. KVM always sets this; leaving it 0
     // is an invalid PAT value and can fail VM-entry when PAT is loaded/used.
     ok &= e::vcpu_vmwrite(slot, 0x2804, 0x0007_0406_0007_0406);
