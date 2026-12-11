@@ -493,6 +493,14 @@ pub extern "C" fn _start() -> ! {
         let reason = e::vcpu_run(slot);
         n += 1;
         if n == 700 {
+            // Dump candidate TSS at guest 0x3000: rsp0 at +4
+            let r0 = unsafe { core::ptr::read_volatile((rgn_va + 0x3000 + 4) as *const u64) };
+            e::log(0xD110u64|((r0&0xffff)<<16)); e::log(0xD111|(((r0>>16)&0xffff)<<16)); e::log(0xD112|(((r0>>32)&0xffff)<<16)); e::log(0xD113|(((r0>>48)&0xffff)<<16));
+            // also what's at 0x3000 raw first 16 bytes
+            let a=unsafe{core::ptr::read_volatile((rgn_va+0x3000) as *const u64)};
+            let b=unsafe{core::ptr::read_volatile((rgn_va+0x3008) as *const u64)};
+            e::log(0xD114u64|((a&0xffff)<<16)); e::log(0xD115|(((a>>16)&0xffff)<<16));
+            e::log(0xD116u64|((b&0xffff)<<16)); e::log(0xD117|(((b>>16)&0xffff)<<16));
             let trb = e::vcpu_vmread(slot, 0x6814);
             let tra = e::vcpu_vmread(slot, 0x4822);
             let gsb = e::vcpu_vmread(slot, 0x6810);
