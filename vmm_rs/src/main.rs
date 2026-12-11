@@ -583,6 +583,21 @@ pub extern "C" fn _start() -> ! {
     let read_tsc = || -> u64 { let lo:u32; let hi:u32; unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); } ((hi as u64)<<32)|lo as u64 };
     for _ in 0..300000 {
         if unsafe { PVH_MODE } {
+            // Long-mode reconcile: the PVH entry starts in 32-bit protected mode (IA-32e cleared).
+            // When the guest later transitions to long mode (pmap trampoline: set CR0.PG + EFER.LME,
+            // then lret to a 64-bit CS), the VMCS entry control MUST have IA-32e set and EFER.LMA=1
+            // or the next VM-entry fails (invalid guest state -> triple fault). Reconcile per entry.
+            let cr0 = e::vcpu_vmread(slot, 0x6800);
+            let efer = e::vcpu_vmread(slot, 0x2806);
+            let want64 = (cr0 & (1u64<<31)) != 0 && (efer & (1u64<<8)) != 0; // PG && LME
+            let entc = e::vcpu_vmread(slot, CTL_ENTRY);
+            if want64 {
+                if entc & (1u64<<9) == 0 { e::vcpu_vmwrite(slot, CTL_ENTRY, entc | (1u64<<9)); }
+                if efer & (1u64<<10) == 0 { e::vcpu_vmwrite(slot, 0x2806, efer | (1u64<<10)); } // set LMA
+            } else {
+                if entc & (1u64<<9) != 0 { e::vcpu_vmwrite(slot, CTL_ENTRY, entc & !(1u64<<9)); }
+                if efer & (1u64<<10) != 0 { e::vcpu_vmwrite(slot, 0x2806, efer & !(1u64<<10)); } // clear LMA
+            }
             let rd = |off: usize| -> u32 { unsafe { core::ptr::read_volatile((rgn_va + lapic_off + off) as *const u32) } };
             let wr = |off: usize, v: u32| { unsafe { core::ptr::write_volatile((rgn_va + lapic_off + off) as *mut u32, v) } };
             let init = rd(0x380);
@@ -951,12 +966,6 @@ pub extern "C" fn _start() -> ! {
                 let cr3 = e::vcpu_vmread(slot, 0x6802);
                 let cr0 = e::vcpu_vmread(slot, 0x6800);
                 let rip = e::vcpu_vmread(slot, 0x681e);
-                // DIAG: GS_BASE, RSP, and the last EXIT_QUAL/detail to see what faulted.
-                let gsb = e::vcpu_vmread(slot, 0x6810);
-                let rspv = e::vcpu_vmread(slot, 0x681c);
-                e::log(0xDD00u64|((gsb&0xffff)<<16)); e::log(0xDD01u64|(((gsb>>16)&0xffff)<<16)); e::log(0xDD02u64|(((gsb>>32)&0xffff)<<16));
-                e::log(0xDD03u64|((rspv&0xffff)<<16)); e::log(0xDD04u64|(((rspv>>16)&0xffff)<<16));
-                e::log(0xDD05u64|((cr3&0xffff)<<16)); e::log(0xDD06u64|(((cr3>>16)&0xffff)<<16));
                 e::log(0xDE91u64 | (((n as u64) & 0xffff) << 16));
                 e::log(0xE100u64 | ((cr3 & 0xffff) << 16)); e::log(0xE101 | (((cr3>>16)&0xffff)<<16)); e::log(0xE102 | (((cr3>>32)&0xffff)<<16));
                 e::log(0xE103u64 | ((cr0 & 0xffff) << 16));
