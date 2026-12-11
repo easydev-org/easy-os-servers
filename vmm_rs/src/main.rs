@@ -286,7 +286,7 @@ pub extern "C" fn _start() -> ! {
     let sec = ctl((1 << 1) | (1 << 7), sec_msr);        // enable EPT + unrestricted guest (32-bit prot, PG=0)
     let sec = (sec | must_be_set(sec_msr)) & may_be_set(sec_msr);
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
-    let pin = (ctl(0, pin_msr) | must_be_set(pin_msr)) & may_be_set(pin_msr); // NO preemption timer (test)
+    let pin = (ctl(1 << 6, pin_msr) | must_be_set(pin_msr)) & may_be_set(pin_msr); // preemption timer
     let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
     let ent = ctl((1 << 9) | (1 << 15), entry_msr); // IA-32e
 
