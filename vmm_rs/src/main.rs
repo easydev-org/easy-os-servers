@@ -671,13 +671,7 @@ pub extern "C" fn _start() -> ! {
             }
             32 => {
                 let msrw = e::vcpu_getgpr(slot, RCX) as u32;
-                if msrw == 0xc0000101 || msrw == 0xc0000102 {
-                    let vv = (e::vcpu_getgpr(slot, RAX) & 0xffff_ffff) | ((e::vcpu_getgpr(slot, RDX) & 0xffff_ffff) << 32);
-                    e::log(0xDB00u64|(((n as u64)&0xffff)<<16));
-                    e::log(0xDB01u64|(((msrw as u64)&0xffff)<<16));
-                    e::log(0xDB02u64|((vv&0xffff)<<16)); e::log(0xDB03u64|(((vv>>16)&0xffff)<<16));
-                    e::log(0xDB04u64|(((vv>>32)&0xffff)<<16)); e::log(0xDB05u64|(((vv>>48)&0xffff)<<16));
-                }
+
                 if msrw==0xc0000081||msrw==0xc0000082||msrw==0xc0000084 { e::log(0xCB91u64 | (((n as u64)&0xffff) << 16)); e::log(0xCB92u64 | (((msrw as u64)&0xffff) << 16)); }
                 if msrw == 0x6e0 { tsd_wr += 1; }
                 if msrw == 0xc0000082 || msrw == 0xc0000081 || msrw == 0xc0000084 { e::log(0xCB90u64 | (((msrw as u64) & 0xffff) << 16)); }
@@ -977,16 +971,7 @@ pub extern "C" fn _start() -> ! {
             52 => {
                 // Preemption-timer exit: rearm and sample the guest RIP to see where it is.
                 cnt_oth += 1;
-                {
-                    let rp = e::vcpu_vmread(slot, 0x681e);
-                    let rs = e::vcpu_vmread(slot, 0x681c);
-                    let cs = e::vcpu_vmread(slot, 0x0802) & 0xffff;
-                    e::log(0xF600u64|(((n as u64)&0xffff)<<16));
-                    e::log(0xF601u64|((cs&0xffff)<<16));
-                    e::log(0xF602u64|((rp&0xffff)<<16)); e::log(0xF603u64|(((rp>>16)&0xffff)<<16));
-                    e::log(0xF604u64|(((rp>>32)&0xffff)<<16)); e::log(0xF605u64|(((rp>>48)&0xffff)<<16));
-                    e::log(0xF606u64|((rs&0xffff)<<16)); e::log(0xF607u64|(((rs>>16)&0xffff)<<16));
-                }
+
                 if cnt_oth % 1500 == 0 {
                     // Dump the tail of the exit ring so we see the last real activity
                     // before the guest went into a pure-timer spin (dead/stuck).
