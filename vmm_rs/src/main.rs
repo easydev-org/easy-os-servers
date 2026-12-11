@@ -917,34 +917,35 @@ pub extern "C" fn _start() -> ! {
             let wr = |off: usize, v: u32| { unsafe { core::ptr::write_volatile((rgn_va + lapic_off + off) as *mut u32, v) } };
             let init = rd(0x380);
             let lvt = rd(0x320);
+            let periodic = (lvt & (1u32 << 17)) != 0;
             let masked   = (lvt & (1u32 << 16)) != 0;
-            // Track re-arms: FreeBSD uses the LAPIC timer in ONE-SHOT mode and re-arms it by
-            // writing 0x380 with the SAME init value each tick. Writes go to the RW backing page
-            // and don't trap, so we cannot see them directly — but we CAN detect the guest's
-            // re-arm indirectly: after expiry we keep re-arming ourselves and firing once per
-            // period. This makes the timer behave like a free-running tick source, which is what
-            // an idle HLT-loop guest needs (its callout/timer subsystem re-arms on each IRQ).
-            if init != lapic_init_seen { lapic_init_seen = init; lapic_base_tsc = read_tsc(); lapic_fired = 0; }
+            if init != lapic_init_seen { lapic_init_seen = init; lapic_base_tsc = read_tsc(); }
             if init != 0 {
                 let now = read_tsc();
-                let initv = init as u64;
-                // Counts elapsed since period start.
                 let elapsed = (now.wrapping_sub(lapic_base_tsc) as u128 * lapic_bus_hz as u128 / host_tsc_hz as u128) as u64;
-                let periods = elapsed / initv;                 // how many full periods since base
-                let rem = elapsed % initv;
-                // Expose the live remaining countdown (monotonic decrease within a period, then the
-                // auto-reload below restarts it). Good for DELAY()/calibration.
-                wr(0x390, (initv - rem) as u32);
-                // Fire the LVT vector once for each newly-elapsed period (handles both periodic
-                // mode and one-shot re-arm-by-same-value). lapic_fired counts periods delivered.
-                if periods as u32 != lapic_fired {
-                    lapic_fired = periods as u32;
+                let initv = init as u64;
+                if elapsed < initv {
+                    wr(0x390, (initv - elapsed) as u32);
+                } else {
+                    let periods = if periodic { elapsed / initv } else { 1 };
+                    if periodic {
+                        lapic_base_tsc = lapic_base_tsc
+                            .wrapping_add(((periods * initv) as u128 * host_tsc_hz as u128 / lapic_bus_hz as u128) as u64);
+                        let rem = (now.wrapping_sub(lapic_base_tsc) as u128 * lapic_bus_hz as u128 / host_tsc_hz as u128) as u64;
+                        wr(0x390, if rem < initv { (initv - rem) as u32 } else { init as u32 });
+                    } else {
+                        wr(0x390, 0);
+                    }
                     let svr = rd(0xF0);
                     let vec = (lvt & 0xff) as u64;
                     let guest_if = (e::vcpu_vmread(slot, 0x6820) & (1<<9)) != 0;
                     let idt_ok = e::vcpu_vmread(slot, 0x6818) != 0;
-                    if !masked && (svr & (1 << 8)) != 0 && guest_if && idt_ok && vec >= 0x20 && vec < 0xff {
+                    let should_fire = !masked && (svr & (1 << 8)) != 0 && guest_if && idt_ok
+                        && vec >= 0x20 && vec < 0xff
+                        && (periodic || lapic_fired == 0);
+                    if should_fire {
                         e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | vec);
+                        lapic_fired = periods as u32;
                     }
                 }
             }
