@@ -886,6 +886,7 @@ pub extern "C" fn _start() -> ! {
     let mut lapic_init_seen: u32 = 0;
     let mut lapic_base_tsc: u64 = 0;
     let mut lapic_fired: u32 = 0; // periods already delivered (for periodic LVT timer pacing)
+    let mut last_tick_tsc: u64 = 0; // host TSC at the last delivered PVH timer tick (paced 100 Hz)
     // LAPIC bus frequency used to decrement the current-count register. FreeBSD's clockcalib
     // measures counts-per-timecounter-tick and then builds a wait target = start + ratio*period.
     // If our counter runs far SLOWER than real hardware relative to the TSC timecounter, that
@@ -1849,11 +1850,28 @@ pub extern "C" fn _start() -> ! {
                     let pvh_timer_ready = (lapic_svr & (1 << 8)) != 0 && (lapic_lvt & (1 << 16)) == 0;
                     let guest_idt_ok = e::vcpu_vmread(slot, 0x6818) != 0;
                     if unsafe { PVH_MODE } {
-                        if guest_if && guest_idt_ok && pvh_timer_ready && dl != 0 {
-                            // TSC-deadline timer armed by the guest: fire its vector when due.
-                            if now.wrapping_sub(dl) < (1u64 << 63) {
-                                e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | wake);
+                        // PVH timer delivery, PACED. FreeBSD registers the LAPIC as its event
+                        // timer and, once attached, idles in HLT waiting for periodic ticks
+                        // ("Timecounters tick every 10.000 msec"). The earlier one-shot model
+                        // fired once and stopped; a naive fire-every-period stormed the VMCS and
+                        // produced VM-entry failures (reason 33). So: deliver exactly one tick
+                        // per ~10 ms of HOST time, only when the LAPIC is enabled + unmasked, the
+                        // guest has a valid IDT, and interrupts are enabled in the guest (IF=1).
+                        // Rate: 100 Hz = every 29_000_000 host TSC ticks at the 2.9 GHz we
+                        // advertise. The vector is the guest's own LVT timer vector.
+                        const TICK_TSC: u64 = 29_000_000;
+                        let pvh_vec = (lapic_lvt & 0xff) as u64;
+                        if guest_if && guest_idt_ok && pvh_timer_ready
+                            && pvh_vec >= 0x20 && pvh_vec < 0xff {
+                            // TSC-deadline armed by the guest: honor it exactly when due.
+                            if dl != 0 && now.wrapping_sub(dl) < (1u64 << 63) {
+                                e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | pvh_vec);
                                 unsafe { TSC_DEADLINE = 0; }
+                                last_tick_tsc = now;
+                            } else if now.wrapping_sub(last_tick_tsc) >= TICK_TSC {
+                                // Periodic 100 Hz tick so an idle HLT loop makes progress.
+                                e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | pvh_vec);
+                                last_tick_tsc = now;
                             }
                         }
                     }
