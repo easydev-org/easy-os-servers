@@ -1151,35 +1151,36 @@ pub extern "C" fn _start() -> ! {
                     pit_latch = ((rax >> 6) & 0x3) as u8; // 0 = channel 0 latch cmd
                     if ((rax >> 6) & 0x3) == 0 { pit_prog = true; }
                 } else if port == 0x40 && !is_in {
-                    // Channel 0 divisor is written LSB then MSB. On the MSB (second) write, latch
-                    // the host TSC so the counter can be derived from real elapsed time (PIT clock
-                    // is 1.193182 MHz). FreeBSD calibrates TSC by sampling this counter over a
-                    // DELAY; a static value yields a bogus "TSC-low 110 MHz" and a panic.
-                    let lo: u32; let hi: u32;
-                    unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
-                    let now_tsc = ((hi as u64)<<32)|lo as u64;
-                    if pit_div_first {
-                        pit_read_lo = (rax & 0xff) as u8;
-                        pit_div_first = false;
+                    if unsafe { PVH_MODE } {
+                        // PVH (FreeBSD): LSB-then-MSB divisor write; latch TSC on MSB for a
+                        // TSC-derived counter (DELAY/TSC calibration).
+                        let lo: u32; let hi: u32;
+                        unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
+                        let now_tsc = ((hi as u64)<<32)|lo as u64;
+                        if pit_div_first { pit_read_lo = (rax & 0xff) as u8; pit_div_first = false; }
+                        else {
+                            pit_divisor = (((rax & 0xff) as u32) << 8) | (pit_read_lo as u32);
+                            if pit_divisor == 0 { pit_divisor = 0x10000; }
+                            pit_div_first = true; pit_tsc_at_prog = now_tsc;
+                        }
                     } else {
-                        pit_divisor = (((rax & 0xff) as u32) << 8) | (pit_read_lo as u32);
+                        // Linux: original behavior (keep last 16 bits written).
+                        pit_divisor = ((pit_divisor >> 8) | (((rax & 0xff) as u32) << 8)) & 0xffff;
                         if pit_divisor == 0 { pit_divisor = 0x10000; }
-                        pit_div_first = true;
-                        pit_tsc_at_prog = now_tsc;
                     }
                 } else if port == 0x40 && is_in {
-                    // Derive the PIT counter from real elapsed host TSC.
-                    let lo: u32; let hi: u32;
-                    unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
-                    let now_tsc = ((hi as u64)<<32)|lo as u64;
-                    let pit_hz = 1_193_182u64;
-                    let tsc_hz = 2_900_000_000u64;
-                    let elapsed_ticks = (now_tsc.wrapping_sub(pit_tsc_at_prog) as u128
-                                         * pit_hz as u128 / tsc_hz as u128) as u64;
-                    let cnt = if pit_divisor == 0 { 0 } else {
-                        (pit_divisor as u64).wrapping_sub(elapsed_ticks % (pit_divisor as u64 + 1))
+                    let c: u64 = if unsafe { PVH_MODE } {
+                        // PVH: TSC-derived countdown.
+                        let lo: u32; let hi: u32;
+                        unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
+                        let now_tsc = ((hi as u64)<<32)|lo as u64;
+                        let elapsed_ticks = (now_tsc.wrapping_sub(pit_tsc_at_prog) as u128 * 1_193_182u128 / 2_900_000_000u128) as u64;
+                        let cnt = if pit_divisor == 0 { 0 } else { (pit_divisor as u64).wrapping_sub(elapsed_ticks % (pit_divisor as u64 + 1)) };
+                        cnt & 0xff
+                    } else {
+                        // Linux: original mid-range static value.
+                        ((pit_divisor as u64) >> 1) & 0xff
                     };
-                    let c = cnt & 0xff;
                     let ne = (rax & !0xff) | c; e::vcpu_setgpr(slot, 0, ne);
                 }
                 // Channel 2 (0x42) + port B (0x61): FreeBSD's i8254_delay uses channel 2 gated
