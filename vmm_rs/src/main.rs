@@ -248,7 +248,7 @@ pub extern "C" fn _start() -> ! {
 
     // Execution controls WITHOUT EPT (nested KVM shadow-pages). HLT exiting +
     // ext-int exiting, 64-bit host & guest.
-    let mut pri = ctl((1 << 31) | (1 << 7) | (1 << 25), pri_msr); // 2nd + HLT + IO bitmaps
+    let mut pri = ctl((1 << 31) | (1 << 7), pri_msr); // 2nd + HLT (no IO bitmaps)
     let sec = ctl((1 << 1) | (1 << 7), sec_msr);        // enable EPT + unrestricted guest (32-bit prot, PG=0)
     let sec = (sec | must_be_set(sec_msr)) & may_be_set(sec_msr);
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
@@ -421,8 +421,6 @@ pub extern "C" fn _start() -> ! {
                 // host in ring 3, write EAX/EBX/ECX/EDX back, advance RIP by 2.
                 let leaf = e::vcpu_getgpr(slot, RAX) as u32;
                 let sub  = e::vcpu_getgpr(slot, RCX) as u32;
-                e::log(0xDE40u64 | ((leaf as u64 & 0xffff) << 16));
-                e::log(0xDE41u64 | ((((leaf as u64) >> 16) & 0xffff) << 16));
                 let (mut a,mut b,mut c,mut d): (u32,u32,u32,u32);
                 unsafe { core::arch::asm!("push rbx","cpuid","mov {ebx:e},ebx","pop rbx",
                     inout("eax") leaf => a, inout("ecx") sub => c, ebx = out(reg) b, out("edx") d); }
@@ -433,6 +431,9 @@ pub extern "C" fn _start() -> ! {
                 // INVPCID instruction -> #UD in native_flush_tlb_global. Linux then uses
                 // the legacy CR4.PGE TLB-flush path.
                 if leaf == 7 && sub == 0 { b &= !(1u32 << 10); }
+                // Extended-topology leaves (0xB/0x1F): report "not present" (all zero) so
+                // detect_extended_topology() terminates instead of looping on our values.
+                if leaf == 0xb || leaf == 0x1f { a=0; b=0; c=0; d=0; }
                 e::vcpu_setgpr(slot, RAX, a as u64);
                 e::vcpu_setgpr(slot, RBX, b as u64);
                 e::vcpu_setgpr(slot, RCX, c as u64);
