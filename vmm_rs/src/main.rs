@@ -939,15 +939,12 @@ pub extern "C" fn _start() -> ! {
                 // spins forever. Inject via VM-entry interruption-info (external IRQ).
                 cnt_oth += 1;
                 {
-                    let lvt = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x320) as *const u32) };
-                    let vec = (lvt & 0xff) as u64;
-                    if cnt_oth == 64 || cnt_oth == 128 || cnt_oth == 192 {
-                        e::log(0xDC00u64|(((cnt_oth as u64)&0xffff)<<16));
-                        e::log(0xDC01u64|((lvt as u64 & 0xffff)<<16)); e::log(0xDC02u64|(((lvt as u64>>16)&0xffff)<<16));
-                    }
-                    if vec >= 0x20 && vec < 0xf0 && (cnt_oth & 0x3f) == 0 {
-                        // type 0 (external interrupt), vector=vec, valid bit 31.
-                        e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | vec);
+                    // The guest uses the PIT (IRQ0 -> vector 0x20) for its tick; it does
+                    // not program the LAPIC timer (LVT stays 0). Deliver IRQ0 (vector 0x20)
+                    // periodically so schedule_timeout / hung_task and the jiffies clock
+                    // advance. type 0 (external IRQ), valid bit 31, vector 0x20.
+                    if (cnt_oth % 8) == 0 {
+                        e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | 0x20);
                     }
                 }
 
