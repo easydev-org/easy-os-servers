@@ -421,7 +421,8 @@ pub extern "C" fn _start() -> ! {
     // fault reaches us as reason 0 with the vector (instead of silently triple-
     // faulting), letting us see what Linux trips on. We re-inject it afterwards.
     let exc_bitmap: u32 = 0; // trap nothing; guest handles all faults via its own IDT
-    ok &= e::vcpu_vmwrite(slot, 0x4004, exc_bitmap as u64); // CTL_EXCEPTION_BITMAP
+    // DIAG: trap #PF (vector 14) and reinject, to observe the recursive-fault chain.
+    ok &= e::vcpu_vmwrite(slot, 0x4004, (exc_bitmap | (1u32<<14)) as u64); // CTL_EXCEPTION_BITMAP (#PF trap: DIAG)
     // EFER: LME=1 and LMA=1. With the "IA-32e mode guest" entry control set, the
     // guest-state EFER.LMA must be 1 (SDM 26.3.1.4) — LMA=0 is invalid guest state.
     ok &= e::vcpu_vmwrite(slot, 0x2806, (1u64<<8)|(1u64<<10)); // LME|LMA
@@ -506,6 +507,7 @@ pub extern "C" fn _start() -> ! {
     let mut cpuid_log = 0u32;
     let mut cnt_a = 0u32; let mut cnt_1f = 0u32; let mut cnt_20 = 0u32; let mut cnt_30 = 0u32; let mut cnt_48 = 0u32; let mut cnt_12 = 0u32; let mut cnt_oth = 0u32;
     let mut exit_idx = 0usize;
+    let mut pf_cnt = 0u32;
     let mut ridx = 0usize;
     let mut rdi_done = 0u64;
     let mut hlt = false;
@@ -739,6 +741,30 @@ pub extern "C" fn _start() -> ! {
             0 => {
                 let info = e::vcpu_vmread(slot, 0x4404);
                 let errc = e::vcpu_vmread(slot, 0x4406);
+                let vec = info & 0xff;
+                if vec == 14 {
+                    // #PF intercepted (DIAG). Log first ones (CR2/RIP/RSP/CS/err),
+                    // then reinject the fault so the guest continues its own handling.
+                    let cr2 = e::vcpu_vmread(slot, 0x640a);
+                    let cs = e::vcpu_vmread(slot, 0x0802);
+                    let rip2 = e::vcpu_vmread(slot, 0x681e);
+                    let rsp2 = e::vcpu_vmread(slot, 0x681c);
+                    if pf_cnt < 48 {
+                        e::log(0xF500u64|(((n as u64)&0xffff)<<16));
+                        e::log(0xF501u64|((errc&0xffff)<<16));
+                        e::log(0xF502u64|((cs&0xffff)<<16));
+                        e::log(0xF503u64|((cr2&0xffff)<<16)); e::log(0xF504u64|(((cr2>>16)&0xffff)<<16));
+                        e::log(0xF505u64|(((cr2>>32)&0xffff)<<16)); e::log(0xF506u64|(((cr2>>48)&0xffff)<<16));
+                        e::log(0xF507u64|((rip2&0xffff)<<16)); e::log(0xF508u64|(((rip2>>16)&0xffff)<<16));
+                        e::log(0xF509u64|((rsp2&0xffff)<<16)); e::log(0xF50Au64|(((rsp2>>16)&0xffff)<<16));
+                    }
+                    pf_cnt += 1;
+                    // Reinject as hardware exception (type 3 <<8), error code from the exit.
+                    let intr = 0x8000_0000u64 | 14u64 | (3u64<<8);
+                    e::vcpu_vmwrite(slot, 0x4016, intr);   // VM_ENTRY_INTR_INFO
+                    e::vcpu_vmwrite(slot, 0x4018, errc);    // VM_ENTRY_EXCEPTION_ERROR_CODE
+                    continue;
+                }
                 let rip  = e::vcpu_vmread(slot, 0x681e);
                 let rsp  = e::vcpu_vmread(slot, 0x681c);
                 let cr3  = e::vcpu_vmread(slot, 0x6802);
