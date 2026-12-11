@@ -301,61 +301,6 @@ pub extern "C" fn _start() -> ! {
     // guest cannot touch it and it never overlaps EPT tables). Hardware loads the
     // guest's values on VM-entry -> the guest's `syscall` jumps to its OWN entry
     // with ZERO per-exit software cost and no contamination of easyos's host MSRs.
-    {
-        // 4 list entries * 16 bytes = 64 bytes fit in one page.
-        let uto = e::untyped_create(1);
-        e::log(0xDE41u64 | ((uto.is_some() as u64) << 16));
-        if let Some(ut) = uto {
-            let rgo = e::region_create_from_untyped(ut, 0, 1);
-            e::log(0xDE42u64 | ((rgo.is_some() as u64) << 16));
-            if let Some(rg) = rgo {
-                let vao = e::region_map(rg);
-                e::log(0xDE43u64 | ((vao.is_some() as u64) << 16));
-                if let Some(va) = vao {
-                    let pa = e::region_phys(rg);
-                    if pa != 0 && pa != u64::MAX {
-                        // 4 entry-load entries: STAR/LSTAR/CSTAR/FMASK (syscall MSRs).
-                        // NOTE: GS_BASE / KERNEL_GS_BASE are deliberately NOT listed.
-                        // GS_BASE is a VMCS field (hardware saves/restores it around each
-                        // exit); forcing it from a list every entry breaks the guest's
-                        // swapgs invariant (user mode expects GS_BASE=0, KGS=percpu), which
-                        // made the entry `swapgs` yield GS=0 -> recursive %gs #PF.
-                        // 5 entry-load entries: STAR/LSTAR/CSTAR/FMASK + KERNEL_GS_BASE.
-                        // KGS occupies slot 4 (msr@pa+64, data@pa+72). GS_BASE itself is a
-                        // VMCS field hardware save/restores automatically, so it is NOT
-                        // listed. KERNEL_GS_BASE has no VMCS field: the exit-store list
-                        // below writes the guest's post-exit KGS value straight back into
-                        // slot 4's data, and the entry list reloads it next entry. That
-                        // keeps the guest's swapgs invariant (user: GS=0/KGS=percpu) intact
-                        // across every VM-exit, so the entry `swapgs` yields the right GS.
-                        // 4 syscall MSRs only. GS_BASE rides the VMCS guest field
-                        // (hardware saves/restores it). KERNEL_GS_BASE has no VMCS field
-                        // but easyos never executes `swapgs` and never uses KERNEL_GS_BASE
-                        // (GS is permanently the per-cpu base there), so the guest's
-                        // physical KERNEL_GS_BASE simply persists across VM-exit/entry —
-                        // exactly what the guest's own `swapgs` needs. Putting KGS in an
-                        // entry-load list was the bug: it forced a stale value every entry
-                        // and broke the guest's swapgs phase (GS=0 in kernel -> %gs #GP).
-                        let msrs: [u32;4] = [0xc0000081, 0xc0000082, 0xc0000083, 0xc0000084];
-                        for (i,&m) in msrs.iter().enumerate() {
-                            let slot0 = va + i*16;
-                            unsafe {
-                                core::ptr::write_unaligned(slot0 as *mut u32, m);
-                                core::ptr::write_unaligned((slot0+4) as *mut u32, 0);
-                                core::ptr::write_unaligned((slot0+8) as *mut u64, 0);
-                            }
-                        }
-                        ok &= e::vcpu_vmwrite(slot, 0x401a, 4);      // ENTRY_MSR_LOAD_COUNT
-                        ok &= e::vcpu_vmwrite(slot, 0x401c, pa);     // ENTRY_MSR_LOAD_ADDR
-                        let ent2 = e::vcpu_vmread(slot, CTL_ENTRY) | (1 << 13);
-                        ok &= e::vcpu_vmwrite(slot, CTL_ENTRY, ent2);
-                        unsafe { MSR_LIST_VA = va as u64; MSR_LIST_PA = pa; }
-                        e::log(0xDE40u64 | (((pa & 0xffff)) << 16));
-                    }
-                }
-            }
-        }
-    }
     ok &= e::vcpu_vmwrite(slot, CTL_ENTRY, ent as u64);
     // EPTP: EPT PML4 physical | (WB memory type 6) | (walk length 3) = bits 3-5=3.
     let eptp = (rgn_pa + EPT_PML4 as u64) | (3 << 3) | (6 << 0);
