@@ -692,7 +692,8 @@ pub extern "C" fn _start() -> ! {
     // PVH has no valid IDT yet during early 64-bit init, so a #PF/#GP would triple-fault
     // silently. Trap #PF(14) and #GP(13) for PVH so we can see the fault vector/RIP/error.
     // DIAG: PVH traps #PF(14) + #GP(13) to capture CR2/error before it escalates.
-    let exc_bitmap: u32 = if unsafe { PVH_MODE } { (1u32 << 14) | (1u32 << 13) } else { 0 };
+    // Use pvh_early (GPA 0x1008) — PVH_MODE is only set later in the pvh32 block.
+    let exc_bitmap: u32 = if pvh_early { (1u32 << 14) | (1u32 << 13) } else { 0 };
     // DIAG: trap #PF (vector 14) and reinject, to observe the recursive-fault chain.
     ok &= e::vcpu_vmwrite(slot, 0x4004, exc_bitmap as u64); // CTL_EXCEPTION_BITMAP
     // EFER: LME=1 and LMA=1. With the "IA-32e mode guest" entry control set, the
