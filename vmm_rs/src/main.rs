@@ -486,6 +486,7 @@ pub extern "C" fn _start() -> ! {
                 ws(0x004, 2);          // version 2
                 ws(0x008, 2);          // device id 2 (block)
                 ws(0x00c, 0x45415359); // vendor 'EASY'
+                ws(0x030, 256);        // QueueNumMax = 256 (virtio-mmio v2; guest then sets QueueNum)
                 // DeviceFeatures low AND high both report VERSION_1 so either sel read sees it:
                 // low word bit31? can't hold bit32. Instead report high word = 1 (VERSION_1) and ALSO
                 // make low word = 1. Linux combines hi<<32|lo; but it reads a SINGLE 0x010 dword per
