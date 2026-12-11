@@ -881,13 +881,14 @@ pub extern "C" fn _start() -> ! {
     let lapic_off: usize = 0x0FE03000;
     let mut lapic_init_seen: u32 = 0;
     let mut lapic_base_tsc: u64 = 0;
-    // LAPIC bus frequency used to decrement the current-count register. Keep it LOW: FreeBSD's
-    // clockcalib waits for cb_lapic_getcount() (= ~current_count) to advance by a delta. With
-    // init=0xffff, current_count ∈ [0,0xffff] so ~count ∈ [0xFFFF0000,0xFFFFFFFF] — only 65535
-    // of 32-bit headroom. delta = bus_hz * measurement_time must stay well under 65535, else the
-    // wait target overflows 32 bits and the loop spins forever (the hang). 1 MHz gives ~1000
-    // ticks/ms, far inside the window, while still moving fast enough to measure.
-    let lapic_bus_hz: u64 = 1_000_000;
+    // LAPIC bus frequency used to decrement the current-count register. FreeBSD's clockcalib
+    // measures counts-per-timecounter-tick and then builds a wait target = start + ratio*period.
+    // If our counter runs far SLOWER than real hardware relative to the TSC timecounter, that
+    // ratio estimate balloons and the target overflows 32 bits -> the spin never terminates
+    // (observed: target r13=0x5b5f81e189 with getcount only ~0x03xxxxxx). Use the same order of
+    // magnitude qemu's emulated LAPIC uses (100 MHz bus) so the ratio is realistic. The auto-rearm
+    // below keeps current_count from sticking at 0 (the earlier pinning bug).
+    let lapic_bus_hz: u64 = 100_000_000;
     let host_tsc_hz: u64 = 2_900_000_000;
     let read_tsc = || -> u64 { let lo:u32; let hi:u32; unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); } ((hi as u64)<<32)|lo as u64 };
     for _ in 0..300000 {
