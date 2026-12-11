@@ -1077,7 +1077,10 @@ pub extern "C" fn _start() -> ! {
                 // Hide the KVM hypervisor: clear CPUID.1:ECX bit31 (hypervisor present) so
                 // Linux does not try kvmclock (which needs host MSRs our guest can't read).
                 if leaf == 1 {
-                    c &= !(1u32 << 31); // no hypervisor present (plain PVH; avoids Xen/KVM guest paths)
+                    // Hypervisor-present bit31: SET for PVH so FreeBSD reads the KVM vendor leaf
+                    // (0x40000000) and registers kvmclock — exactly the direct-KVM boot that
+                    // reaches login. Linux keeps it clear (plain boot path, already green).
+                    if unsafe { PVH_MODE } { c |= 1u32 << 31; } else { c &= !(1u32 << 31); }
                     c &= !(1u32 << 21); // x2APIC
                     c &= !(1u32 << 17); // PCID: nested VMX + PCID CR3/TLB semantics are
                                         // fragile; force non-PCID CR3 so context switches
