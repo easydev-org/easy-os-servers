@@ -1282,6 +1282,24 @@ pub extern "C" fn _start() -> ! {
                     e::log(0xE112u64|((e3&0xffff)<<16)); e::log(0xE113u64|(((e3>>16)&0xffff)<<16));
                     e::log(0xE114u64|((e2&0xffff)<<16)); e::log(0xE115u64|(((e2>>16)&0xffff)<<16));
                     e::log(0xE116u64|((i4<<16))); e::log(0xE117u64|((i3<<16))); e::log(0xE118u64|((i2<<16)));
+                    // The faulting instruction at 0x80941fbc is `mov edx,[0x8107ab38]` (a DATA read).
+                    // Walk the guest tables for that DATA VA too, and dump raw PD[0..12] of the
+                    // high-half PD (PDPTE[510]) so we can see which 2MB regions are mapped.
+                    if e3 & 1 != 0 && e3 & 0x80 == 0 {
+                        let pdpd = e3 & 0xf_ffff_ffff_f000;
+                        let dva: u64 = 0xffff_ffff_8107_ab38;
+                        let di2 = ((dva>>21)&0x1ff) as u64;
+                        let de2 = rdw(pdpd + di2*8);
+                        e::log(0xE119u64|((di2<<16)));
+                        e::log(0xE11Au64|((de2&0xffff)<<16)); e::log(0xE11Bu64|(((de2>>16)&0xffff)<<16));
+                        e::log(0xE11Cu64|(((de2>>32)&0xffff)<<16));
+                        for k in 0..12u64 {
+                            let pe = rdw(pdpd + k*8);
+                            e::log(0xE140u64|(((k as u64)<<16)));
+                            e::log(0xE141u64|((pe&0xffff)<<16)); e::log(0xE142u64|(((pe>>16)&0xffff)<<16));
+                            e::log(0xE143u64|(((pe>>32)&0xffff)<<16));
+                        }
+                    }
                 }
                 // Dump the last 8 exits (reason+rip) leading to the triple fault, plus EFER.
                 {
