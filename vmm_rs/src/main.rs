@@ -933,10 +933,21 @@ pub extern "C" fn _start() -> ! {
                 break;
             }
             52 => {
-                // Preemption-timer exit: rearm and sample the guest RIP to see where it is.
+                // Preemption-timer exit: deliver the guest's own LAPIC timer interrupt,
+                // which it programmed into the fake LAPIC (LVT timer @0x320, vector in
+                // bits 7:0). Without a real tick the guest's schedule_timeout / hung_task
+                // spins forever. Inject via VM-entry interruption-info (external IRQ).
                 cnt_oth += 1;
+                {
+                    let lvt = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x320) as *const u32) };
+                    let vec = (lvt & 0xff) as u64;
+                    if vec >= 0x20 && vec < 0xf0 && (cnt_oth & 0x3f) == 0 {
+                        // type 0 (external interrupt), vector=vec, valid bit 31.
+                        e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | vec);
+                    }
+                }
 
-                if cnt_oth % 500 == 0 {
+                if cnt_oth % 5000 == 0 {
                     // Dump the tail of the exit ring so we see the last real activity
                     // before the guest went into a pure-timer spin (dead/stuck).
                     for kk in 0..6 {
