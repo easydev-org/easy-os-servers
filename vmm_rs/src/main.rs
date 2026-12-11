@@ -588,12 +588,7 @@ pub extern "C" fn _start() -> ! {
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
     // Preemption timer: Linux needs it (idle driver ticks); PVH must NOT use it during the
     // 32->64-bit transition (it livelocks the stub: every exit is the timer at the same RIP).
-    // Preemption timer: Linux needs it (idle/timer ticks). PVH (FreeBSD/NetBSD) early boot must
-    // run natively through pmap_bootstrap's mov-cr3/EFER sequence with NO asynchronous VM-exit;
-    // a timer exit there disturbs the CR3/pmap state and ends in a triple fault. Disable the
-    // timer outright for PVH by NOT setting PIN bit6 (changing only the timer value did not stop
-    // it under nested KVM). PVH boot still exits on CPUID/MSR/IO, so it makes progress.
-    let pin = if pvh_early { ctl(0, pin_msr) } else { ctl(1 << 6, pin_msr) };
+    let pin = ctl(1 << 6, pin_msr); // preempt timer ON (needed to drive timer/MSR progress)
     let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
     let ent = ctl((1 << 9) | (1 << 15), entry_msr); // IA-32e
 
@@ -696,9 +691,10 @@ pub extern "C" fn _start() -> ! {
     // faulting), letting us see what Linux trips on. We re-inject it afterwards.
     // PVH has no valid IDT yet during early 64-bit init, so a #PF/#GP would triple-fault
     // silently. Trap #PF(14) and #GP(13) for PVH so we can see the fault vector/RIP/error.
-    // #PF trapping disabled: the guest handles faults via its own IDT (a trapped #PF
-    // aborts the run at the first fault before the IDT is live).
-    let exc_bitmap: u32 = 0;
+    // PVH: trap #PF(14) + #GP(13) so the FIRST fault surfaces with vector/error/GLA, then
+    // REINJECT it into the guest's own IDT (faithful VMM behavior). This both gives us ground
+    // truth and lets the guest's real #PF/#GP handler run instead of silently triple-faulting.
+    let exc_bitmap: u32 = if pvh_early { (1u32 << 14) | (1u32 << 13) } else { 0 };
     // DIAG: trap #PF (vector 14) and reinject, to observe the recursive-fault chain.
     ok &= e::vcpu_vmwrite(slot, 0x4004, exc_bitmap as u64); // CTL_EXCEPTION_BITMAP
     // EFER: LME=1 and LMA=1. With the "IA-32e mode guest" entry control set, the
