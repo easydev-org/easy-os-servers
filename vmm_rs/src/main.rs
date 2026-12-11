@@ -795,6 +795,14 @@ pub extern "C" fn _start() -> ! {
                     // XEN_CPUID_FEAT flags: report a modest feature set (PV, timers).
                     a = 0; b = 0; c = 0; d = 0;
                 }
+                // KVM/Hyper-V "TSC frequency in KHz" leaf (0x40000010). FreeBSD's LAPIC
+                // calibration reads EBX from here to size lapic_timer_frequency; returning 0
+                // made it divide by zero (trap 18). Report the real ~2.9 GHz TSC.
+                if leaf == 0x4000_0010 {
+                    a = 2_900_000; b = 0; c = 0; d = 0;
+                }
+                // KVM pvclock system time leaves (0x40000020..0x40000022) — not needed, zero.
+                if leaf >= 0x4000_0020 && leaf <= 0x4000_0022 { a = 0; b = 0; c = 0; d = 0; }
                 e::vcpu_setgpr(slot, RAX, a as u64);
                 e::vcpu_setgpr(slot, RBX, b as u64);
                 e::vcpu_setgpr(slot, RCX, c as u64);
