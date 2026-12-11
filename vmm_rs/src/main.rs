@@ -252,7 +252,7 @@ pub extern "C" fn _start() -> ! {
     let sec = ctl((1 << 1) | (1 << 7), sec_msr);        // enable EPT + unrestricted guest (32-bit prot, PG=0)
     let sec = (sec | must_be_set(sec_msr)) & may_be_set(sec_msr);
     pri = (pri | must_be_set(pri_msr)) & may_be_set(pri_msr);
-    let pin = (ctl(1 << 0, pin_msr) | must_be_set(pin_msr)) & may_be_set(pin_msr);
+    let pin = (ctl(0, pin_msr) | must_be_set(pin_msr)) & may_be_set(pin_msr); // no external-int exit
     let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
     let ent = ctl((1 << 9) | (1 << 15), entry_msr); // IA-32e
 
@@ -725,6 +725,10 @@ pub extern "C" fn _start() -> ! {
                     if tick_cnt <= 3 || tick_cnt % 1000 == 0 { e::log(0xCB00u64 | (((tick_cnt as u64) & 0xffff) << 16)); }
                 }
                 e::vcpu_vmwrite(slot, 0x482e, 0x2000);
+            }
+            1 => {
+                // External interrupt exit: no emulated PIC delivered it; ignore and resume
+                // (do not break — the guest must continue its timer/PIT init).
             }
             _ => { e::log(0xDE98u64 | (((reason & 0xffff) as u64) << 16)); break; }
         }
