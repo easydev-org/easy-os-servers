@@ -871,10 +871,15 @@ pub extern "C" fn _start() -> ! {
                                 // Dump the first PML4E of the new CR3 to check it is valid.
                                 let pml4_va = rgn_va + (val & 0x000f_ffff_ffff_f000) as usize;
                                 let e0 = unsafe { core::ptr::read_volatile(pml4_va as *const u64) };
+                                let e511 = unsafe { core::ptr::read_volatile((pml4_va+511*8) as *const u64) };
                                 e::log(0xDB84u64|((e0&0xffff)<<16));
                                 e::log(0xDB85u64|(((e0>>16)&0xffff)<<16));
                                 e::log(0xDB86u64|(((e0>>32)&0xffff)<<16));
                                 e::log(0xDB87u64|(((e0>>48)&0xffff)<<16));
+                                e::log(0xDB88u64|((e511&0xffff)<<16));
+                                e::log(0xDB89u64|(((e511>>16)&0xffff)<<16));
+                                e::log(0xDB8Au64|(((e511>>32)&0xffff)<<16));
+                                e::log(0xDB8Bu64|(((e511>>48)&0xffff)<<16));
                             }
                         }
                         4 => { e::vcpu_vmwrite(slot, 0x6804, val | (1u64 << 13)); }
