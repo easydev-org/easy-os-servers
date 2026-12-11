@@ -1121,7 +1121,10 @@ pub extern "C" fn _start() -> ! {
                     let lvt = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x320) as *const u32) };
                     let vec = (lvt & 0xff) as u64;
                     let wake = if vec >= 0x20 && vec < 0xff { vec } else { 0x20 };
+                    let guest_if = (e::vcpu_vmread(slot, 0x6820) & (1<<9)) != 0;
                     let dl = unsafe { TSC_DEADLINE };
+                    if !guest_if { /* IF=0: do not inject (would be a rejected VM-entry) */ }
+                    else {
                     if dl != 0 && now.wrapping_sub(dl) < (1u64 << 63) {
                         // Real TSC-deadline expired: deliver the LVT vector.
                         e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | wake);
@@ -1131,6 +1134,7 @@ pub extern "C" fn _start() -> ! {
                         // re-arms its timer, so a pure one-shot model starves it. Deliver a periodic
                         // tick so its scheduler/timekeeping advances and it leaves the spin.
                         e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | wake);
+                    }
                     }
                 }
                 if cnt_oth % 5000 == 0 {
