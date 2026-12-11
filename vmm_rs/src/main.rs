@@ -512,21 +512,18 @@ pub extern "C" fn _start() -> ! {
     for _ in 0..300000 {
         let reason = e::vcpu_run(slot);
         n += 1;
-        // Log CS + GUEST_GS_BASE(0x6810) + RIP + RSP at every exit in a tight window
-        // around the userspace->kernel transition, to see if GS base is sane.
-        if n>=44000 && n<=47500 {
+        // Log each exit while the guest CS is a user code selector (RPL=3).
+        {
             let cs = e::vcpu_vmread(slot, 0x0802);
-            let gsb = e::vcpu_vmread(slot, 0x6810);
-            let gsk = e::vcpu_vmread(slot, 0x6812); // (may be unsupported)
-            let rip = e::vcpu_vmread(slot, 0x681e);
-            let rsp = e::vcpu_vmread(slot, 0x681c);
-            e::log(0xE400u64|(((n as u64)&0xffff)<<16));
-            e::log(0xE401u64|((cs&0xffff)<<16));
-            e::log(0xE402u64|((gsb&0xffff)<<16)); e::log(0xE403u64|(((gsb>>16)&0xffff)<<16));
-            e::log(0xE404u64|(((gsb>>32)&0xffff)<<16)); e::log(0xE405u64|(((gsb>>48)&0xffff)<<16));
-            e::log(0xE406u64|((rsp&0xffff)<<16)); e::log(0xE407u64|(((rsp>>32)&0xffff)<<16));
-            e::log(0xE408u64|((rip&0xffff)<<16)); e::log(0xE409u64|(((rip>>32)&0xffff)<<16));
-            e::log(0xE40Au64|((gsk&0xffff)<<16)); e::log(0xE40Bu64|(((gsk>>32)&0xffff)<<16));
+            if (cs & 3) == 3 && n > 1 {
+                let rip = e::vcpu_vmread(slot, 0x681e);
+                let rsp = e::vcpu_vmread(slot, 0x681c);
+                e::log(0xE500u64|(((n as u64)&0xffff)<<16));
+                e::log(0xE501u64|((reason&0xffff)<<16));
+                e::log(0xE502u64|((rip&0xffff)<<16)); e::log(0xE503u64|(((rip>>16)&0xffff)<<16));
+                e::log(0xE504u64|((rsp&0xffff)<<16)); e::log(0xE505u64|(((rsp>>16)&0xffff)<<16));
+                e::log(0xE506u64|((e::vcpu_exitinfo(slot,0)&0xffff)<<16));
+            }
         }
         if n <= 40 { e::log(0xC700u64 | (((n as u64) & 0xffff) << 16)); e::log(0xC701u64 | ((reason & 0xffff) << 16)); }
         if (n <= 6 || (n>=3000 && n<=3010)) { let rp = e::vcpu_vmread(slot,0x681e); e::log(0xC800u64|(((n as u64)&0xffff)<<16)); e::log(0xC801u64|((reason&0xffff)<<16)); e::log(0xC802u64|((rp&0xffff)<<16)); e::log(0xC803u64|(((rp>>16)&0xffff)<<16)); }
