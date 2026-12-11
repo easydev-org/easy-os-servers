@@ -1755,8 +1755,9 @@ pub extern "C" fn _start() -> ! {
                         let init = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x380) as *const u32) };
                         let r13 = e::vcpu_getgpr(slot, 13);
                         let rax = e::vcpu_getgpr(slot, 0);
-                        e::log(0xDC00u64|((cur & 0xffff)<<16)); e::log(0xDC01|(((cur as u64>>16)&0xffff)<<16));
-                        e::log(0xDC02u64|((init & 0xffff)<<16)); e::log(0xDC03|(((init as u64>>16)&0xffff)<<16));
+                        let cur64 = cur as u64; let init64 = init as u64;
+                        e::log(0xDC00u64|((cur64 & 0xffff)<<16)); e::log(0xDC01|(((cur64>>16)&0xffff)<<16));
+                        e::log(0xDC02u64|((init64 & 0xffff)<<16)); e::log(0xDC03|(((init64>>16)&0xffff)<<16));
                         e::log(0xDC04u64|((r13 & 0xffff)<<16)); e::log(0xDC05|(((r13>>16)&0xffff)<<16)); e::log(0xDC06|(((r13>>32)&0xffff)<<16));
                         e::log(0xDC07u64|((rax & 0xffff)<<16)); e::log(0xDC08|(((rax>>16)&0xffff)<<16)); e::log(0xDC09|(((rax>>32)&0xffff)<<16));
                     }
