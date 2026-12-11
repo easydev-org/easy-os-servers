@@ -169,9 +169,11 @@ unsafe fn virtio_mmio_access(rgn_va: usize, off: u64, is_write: bool, size: usiz
 /// RIP. Handles the forms Linux's virtio-mmio driver uses: MOV r8/16/32/64 <-> moffs/mem, plus
 /// imm->mem. We re-read the instruction bytes from guest memory at RIP.
 unsafe fn handle_mmio_mov(rgn_va: usize, slot: usize, cr3: u64, rip: u64, gpa: u64) -> bool {
-    let ipa = gva_to_gpa(rgn_va, cr3, rip);
-    if unsafe { VIRT_BASE } != 0 && cnt48v <= 6 { cnt48v += 1; e::log(0xDEC0u64|((ipa & 0xffff)<<16)); e::log(0xDEC1u64|(((ipa>>16)&0xffff)<<16)); }
-    if ipa == u64::MAX { return false; }
+    let mut ipa = gva_to_gpa(rgn_va, cr3, rip);
+    if ipa == u64::MAX {
+        // Fallback: nokaslr kernel VA <-> phys is (va - KERNBASE); KERNBASE=0xffffffff80000000.
+        ipa = rip.wrapping_sub(0xffff_ffff_8000_0000);
+    }
     let base = rgn_va + (ipa as usize & 0x0fff_ffff);
     let mut b0 = core::ptr::read_volatile(base as *const u8);
     let mut pfx = 0usize;
