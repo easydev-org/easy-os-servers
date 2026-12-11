@@ -548,6 +548,21 @@ pub extern "C" fn _start() -> ! {
             ring_i = (ring_i + 1) % RING;
         }
         if n <= 40 { e::log(0xC700u64 | (((n as u64) & 0xffff) << 16)); e::log(0xC701u64 | ((reason & 0xffff) << 16)); }
+        // DIAG: once kvmclock is live and the guest is spinning (likely srcu), sample RFLAGS.IF +
+        // IDTR/GDTR + guest RIP so we can tell whether interrupts are even enabled to be delivered.
+        if unsafe { KVMCLOCK_ON } && n % 4000 == 0 && n > 20000 {
+            let rf = e::vcpu_vmread(slot, 0x6820);
+            let idtb = e::vcpu_vmread(slot, 0x6818);
+            let gdtb = e::vcpu_vmread(slot, 0x6816);
+            let gcs = e::vcpu_vmread(slot, 0x0802) & 0xffff;
+            let grip = e::vcpu_vmread(slot, 0x681e);
+            e::log(0xDB10u64|(((n as u64)&0xffff)<<16));
+            e::log(0xDB11u64|((rf&0xffff)<<16));          // RFLAGS low (bit9 = IF)
+            e::log(0xDB12u64|((gcs&0xffff)<<16));
+            e::log(0xDB13u64|((idtb&0xffff)<<16)); e::log(0xDB14u64|(((idtb>>32)&0xffff)<<16));
+            e::log(0xDB15u64|((grip&0xffff)<<16)); e::log(0xDB16u64|(((grip>>16)&0xffff)<<16));
+            e::log(0xDB17u64|((gdtb&0xffff)<<16));
+        }
         if (n <= 6 || (n>=3000 && n<=3010)) { let rp = e::vcpu_vmread(slot,0x681e); e::log(0xC800u64|(((n as u64)&0xffff)<<16)); e::log(0xC801u64|((reason&0xffff)<<16)); e::log(0xC802u64|((rp&0xffff)<<16)); e::log(0xC803u64|(((rp>>16)&0xffff)<<16)); }
         if reason == 0xFFFF || reason == u64::MAX {
             e::log(0xDEB0u64 | ((reason & 0xffff) << 16)); // raw return (0xFFFF=VMFAIL)
