@@ -414,11 +414,23 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
             e::log(0xBE41u64 | ((req_type as u64 & 0xffff) << 16));
             e::log(0xBE42u64 | ((sector & 0xffff) << 16));
             e::log(0xBE43u64 | (((hflags as u64) & 0xffff) << 16));
-            // For GET_ID: log the data-desc length so we know the buffer size FreeBSD expects.
+            // For GET_ID: dump the full desc chain (addr/len/flags) to see its layout.
             if req_type == 11 {
-                let de = qdesc + hnext as u64*16;
-                let dl = gread(rgn_va, de+8, 4) as u32;
-                e::log(0xBE44u64 | ((dl as u64 & 0xffff) << 16));
+                let mut c2 = head as u64; let mut k = 0u32;
+                loop {
+                    if k > 6 { break; }
+                    let de = qdesc + c2*16;
+                    let a = gread(rgn_va, de, 8);
+                    let l = gread(rgn_va, de+8, 4) as u32;
+                    let fl= gread(rgn_va, de+12, 2) as u16;
+                    let nx= gread(rgn_va, de+14, 2) as u16;
+                    e::log(0xBE44u64 | (((k as u64) & 0xffff) << 16));
+                    e::log(0xBE45u64 | (((a & 0xffff) as u64) << 16));
+                    e::log(0xBE46u64 | ((l as u64 & 0xffff) << 16));
+                    e::log(0xBE47u64 | (((fl as u64) & 0xffff) << 16));
+                    if fl & 1 == 0 { break; }
+                    c2 = nx as u64; k += 1;
+                }
             }
         }
         let src_base = DISK_VA + (sector as usize)*512;
