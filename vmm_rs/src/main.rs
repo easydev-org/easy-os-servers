@@ -445,12 +445,14 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
                     // disk bytes are the ELF magic 0x7f454c46 still exec-fails, the fault is not the
                     // data path. Tag 0xBE80(index)/0xBE81(sector)/0xBE82(disk dword)/0xBE83(guest dword).
                     if off == 0 && VIRT_REQ_COUNT <= 40 && addr != 0 {
-                        let ddw = gread(rgn_va, src_base as u64, 4);
-                        let gdw = gread(rgn_va, addr, 4);
+                        // src_base is a HOST VA (DISK region); read it directly (gread masks to the
+                        // RAM region and would read the wrong memory).
+                        let ddw = core::ptr::read_volatile(src_base as *const u32);
+                        let gdw = core::ptr::read_volatile((rgn_va + ((addr as usize) & 0x0fff_ffff)) as *const u32);
                         e::log(0xBE80u64 | (((VIRT_REQ_COUNT as u64) & 0xffff) << 16));
                         e::log(0xBE81u64 | ((sector & 0xffff) << 16));
-                        e::log(0xBE82u64 | ((ddw & 0xffff) << 16));
-                        e::log(0xBE83u64 | ((gdw & 0xffff) << 16));
+                        e::log(0xBE82u64 | ((ddw as u64 & 0xffff) << 16));
+                        e::log(0xBE83u64 | ((gdw as u64 & 0xffff) << 16));
                     }
                 } else if req_type == VIRTIO_BLK_T_OUT {
                     for i in 0..n {
