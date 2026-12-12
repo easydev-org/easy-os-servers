@@ -402,7 +402,8 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
         //                                                          test misclassified it as status
         //                                                          and copied ZERO bytes!)
         //   desc[n-1]          = 1-byte status                 -- device WRITES 0 = OK
-        let mut descs: [(u64,u32,u16); 8] = [(0,0,0); 8];
+        // Walk the WHOLE chain (up to 64 descriptors; a 2 MiB read via seg_max spans many).
+        let mut descs: [(u64,u32,u16); 64] = [(0,0,0); 64];
         let mut cnt = 0usize;
         loop {
             let de = qdesc + d*16;
@@ -416,11 +417,14 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
         }
         if cnt < 2 { VIRT_LAST_AVAIL = VIRT_LAST_AVAIL.wrapping_add(1); continue; }
         let hdr = descs[0].0;
-        if cnt >= 3 { datap = descs[1].0; datal = descs[1].1; }
         statusp = descs[cnt-1].0;
-        let total_read = if cnt >= 3 { datal } else { 0 };
+        // Data descriptors are descs[1..cnt-1]; concatenate them (the device writes/reads the
+        // request payload across them in order). total_len is the sum.
+        let mut total_len: u32 = 0;
+        for k in 1..cnt-1 { total_len = total_len.saturating_add(descs[k].1); }
         let req_type = gread(rgn_va, hdr, 4) as u32;
         let sector   = gread(rgn_va, hdr+8, 8);
+        datal = total_len; datap = if cnt >= 3 { descs[1].0 } else { 0 };
         // DIAG: count + log the first few block requests so we can see whether GEOM is issuing
         // reads (and of what type) or whether the queue never delivers any.
         VIRT_REQ_COUNT = VIRT_REQ_COUNT.wrapping_add(1);
@@ -437,35 +441,37 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
         const VIRTIO_BLK_T_IN: u32 = 0;
         const VIRTIO_BLK_T_OUT: u32 = 1;
         if req_type == VIRTIO_BLK_T_IN {
-            // READ: copy `datal` bytes from the disk image into the guest data buffer.
-            let src = DISK_VA + (sector as usize)*512;
-            let n = datal as usize;
-            for i in 0..n {
-                let by = core::ptr::read_volatile((src + i) as *const u8);
-                core::ptr::write_volatile((rgn_va + ((datap as usize) & 0x0fff_ffff) + i) as *mut u8, by);
-            }
-            // DIAG: for the first request, show the ext4 magic at superblock offset 0x38 (0x53EF)
-            // from BOTH the disk source and the guest buffer we wrote, to prove the data path.
-            if VIRT_REQ_COUNT == 1 && sector == 2 {
-                let dmagic = core::ptr::read_volatile((src + 0x38) as *const u16);
-                let gbuf = rgn_va + ((datap as usize) & 0x0fff_ffff);
-                let gmagic = core::ptr::read_volatile((gbuf + 0x38) as *const u16);
-                e::log(0xBE70u64 | ((dmagic as u64 & 0xffff) << 16));
-                e::log(0xBE71u64 | ((gmagic as u64 & 0xffff) << 16));
-                e::log(0xBE72u64 | ((DISK_VA as u64 & 0xffff) << 16));
+            // READ: scatter the disk bytes across the data descriptors in order (a 2 MiB read
+            // spans many non-contiguous buffers; a single contiguous copy from datap corrupted
+            // everything past the first segment — busybox failed exec with ENOEXEC=-8).
+            let src_base = DISK_VA + (sector as usize)*512;
+            let mut off = 0usize;
+            for k in 1..cnt-1 {
+                let (addr, len, _fl) = descs[k];
+                let buf = rgn_va + ((addr as usize) & 0x0fff_ffff);
+                for i in 0..len as usize {
+                    let by = core::ptr::read_volatile((src_base + off + i) as *const u8);
+                    core::ptr::write_volatile((buf + i) as *mut u8, by);
+                }
+                off += len as usize;
             }
         } else if req_type == VIRTIO_BLK_T_OUT {
-            let dst = DISK_VA + (sector as usize)*512;
-            let n = datal as usize;
-            for i in 0..n {
-                let by = core::ptr::read_volatile((rgn_va + ((datap as usize) & 0x0fff_ffff) + i) as *const u8);
-                core::ptr::write_volatile((dst + i) as *mut u8, by);
+            let dst_base = DISK_VA + (sector as usize)*512;
+            let mut off = 0usize;
+            for k in 1..cnt-1 {
+                let (addr, len, _fl) = descs[k];
+                let buf = rgn_va + ((addr as usize) & 0x0fff_ffff);
+                for i in 0..len as usize {
+                    let by = core::ptr::read_volatile((buf + i) as *const u8);
+                    core::ptr::write_volatile((dst_base + off + i) as *mut u8, by);
+                }
+                off += len as usize;
             }
         }
         if statusp != 0 { core::ptr::write_volatile((rgn_va + ((statusp as usize) & 0x0fff_ffff)) as *mut u8, 0); }
         let used_slot = (gread(rgn_va, used+2, 2) as u16) as u64;
         gwrite(rgn_va, used + 4 + (used_slot % qnum as u64)*8, 4, head as u64);
-        gwrite(rgn_va, used + 4 + (used_slot % qnum as u64)*8 + 4, 4, total_read as u64);
+        gwrite(rgn_va, used + 4 + (used_slot % qnum as u64)*8 + 4, 4, total_len as u64);
         // A request completed: bump the used-ring index.
         gwrite(rgn_va, used + 2, 2, used_slot.wrapping_add(1) as u64);
         // Set InterruptStatus (0x60) bit0 "used ring updated" IN THE BACKING PAGE. The virtio-mmio
