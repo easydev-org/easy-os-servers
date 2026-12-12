@@ -444,15 +444,19 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
                     // first 4 bytes of the DISK source (what the guest SHOULD get). If a read whose
                     // disk bytes are the ELF magic 0x7f454c46 still exec-fails, the fault is not the
                     // data path. Tag 0xBE80(index)/0xBE81(sector)/0xBE82(disk dword)/0xBE83(guest dword).
-                    if off == 0 && VIRT_REQ_COUNT <= 40 && addr != 0 {
-                        // src_base is a HOST VA (DISK region); read it directly (gread masks to the
-                        // RAM region and would read the wrong memory).
-                        let ddw = core::ptr::read_volatile(src_base as *const u32);
-                        let gdw = core::ptr::read_volatile((rgn_va + ((addr as usize) & 0x0fff_ffff)) as *const u32);
+                    if off == 0 && sector == 0x88 {
+                        // Inode-table block 68. Inode 2's i_file_acl is at offset 104. Dump disk vs
+                        // guest dwords at several offsets (incl 0x68=104) to find any partial copy.
+                        let gb = rgn_va + ((addr as usize) & 0x0fff_ffff);
+                        let ri = |o: usize| -> u32 {
+                            let dd = core::ptr::read_volatile((src_base + o) as *const u32);
+                            let gg = core::ptr::read_volatile((gb + o) as *const u32);
+                            e::log(0xBE82u64 | (((dd as u64) & 0xffff) << 16));
+                            e::log(0xBE83u64 | (((gg as u64) & 0xffff) << 16));
+                            gg
+                        };
                         e::log(0xBE80u64 | (((VIRT_REQ_COUNT as u64) & 0xffff) << 16));
-                        e::log(0xBE81u64 | ((sector & 0xffff) << 16));
-                        e::log(0xBE82u64 | ((ddw as u64 & 0xffff) << 16));
-                        e::log(0xBE83u64 | ((gdw as u64 & 0xffff) << 16));
+                        ri(0x00); ri(0x40); ri(0x68); ri(0xc8);
                     }
                 } else if req_type == VIRTIO_BLK_T_OUT {
                     for i in 0..n {
