@@ -539,16 +539,18 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
             // POST-COPY: relocate the first data buffer's GPA is no longer in scope here, so
             // re-derive it from the header chain, then read inode2 mode (buf+0x80) + file_acl
             // (buf+0xE8) for the inode-table read (sector 0x88). This is what the GUEST sees.
-            if sector == 0x88 || sector == 0x136c || sector == 0x288 || sector == 0x2a4 || sector == 0x2a6 || sector == 0x2a8 || sector == 0x928 {
+            if sector == 0x968 {
+                // /init's first data block: dump ELF header fields the kernel validates.
                 let de = qdesc + hnext as u64*16;
                 let a = gread(rgn_va, de, 8);
-                let db = (a as usize) & 0x0fff_ffff;
-                let dw0 = core::ptr::read_volatile((rgn_va + db) as *const u32);
-                let dw1 = core::ptr::read_volatile((rgn_va + db + 4) as *const u32);
-                e::log(0xBE95u64 | ((sector as u64 & 0xffff) << 16));
-                e::log(0xBE96u64 | ((dw0 as u64 & 0xffff) << 16));
-                e::log(0xBE97u64 | ((dw1 as u64 & 0xffff) << 16));
-                e::log(0xBE98u64 | (((dw0>>16) as u64 & 0xffff) << 16));
+                let db = rgn_va + ((a as usize) & 0x0fff_ffff);
+                let g32 = |o: usize| core::ptr::read_volatile((db+o) as *const u32);
+                let g16 = |o: usize| core::ptr::read_volatile((db+o) as *const u16);
+                e::log(0xBE95u64 | ((g32(0)&0xffff)<<16));           // magic
+                e::log(0xBE96u64 | ((g16(0x10)&0xffff)<<16));        // e_type
+                e::log(0xBE97u64 | ((g16(0x12)&0xffff)<<16));        // e_machine
+                e::log(0xBE98u64 | ((g16(0x36)&0xffff)<<16));        // e_phentsize
+                e::log(0xBE99u64 | ((g16(0x38)&0xffff)<<16));        // e_phnum
             }
         }
         // DIAG: for GET_ID, log statusp (should be nonzero) and the status byte we write.
