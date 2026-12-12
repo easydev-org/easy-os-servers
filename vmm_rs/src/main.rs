@@ -2200,6 +2200,13 @@ pub extern "C" fn _start() -> ! {
                 unsafe { VIRT_IRQ_PENDING = 0; VIRT_INJ_OK = VIRT_INJ_OK.wrapping_add(1); }
             }
         }
+        // Periodic PVH completion-path visibility: pending / injected / vector / guest IF.
+        if unsafe { PVH_MODE } && n % 8000 == 0 {
+            e::log(0xBE70u64 | ((unsafe { VIRT_IRQ_PENDING } as u64 & 0xffff) << 16));
+            e::log(0xBE71u64 | ((unsafe { VIRT_INJ_OK } as u64 & 0xffff) << 16));
+            e::log(0xBE72u64 | ((unsafe { VIRT_IRQ_VECTOR } as u64 & 0xffff) << 16));
+            e::log(0xBE73u64 | (((e::vcpu_vmread(slot, 0x6820) & (1<<9)) != 0) as u64) << 16);
+        }
     }
     // Dump the exit ring via log tags (RD=tag<<16|value scheme). Each snapshot is
     // 6 words; tags 0xDA01.. for ns index, then fields. Use 0xDA00=index marker.
