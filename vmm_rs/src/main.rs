@@ -1102,6 +1102,14 @@ pub extern "C" fn _start() -> ! {
         e::vcpu_vmwrite(slot, 0x482e, 0x4000);
         let reason = e::vcpu_run(slot);
         n += 1;
+        // Clear the VM-entry interruption-info field after each exit. Any interrupt we injected
+        // on the previous iteration's tail has now been consumed by this entry. Under NESTED KVM
+        // the hardware does NOT clear the L1 VMCS field (0x4016) after delivering to L2, so its
+        // valid bit (31) stays set forever — which would make every later injection's
+        // `bit31==0` guard fail and wedge the guest after its FIRST interrupt (observed: one disk
+        // read, then infinite stall in wait_for_completion). Clearing here each exit guarantees a
+        // fresh injection slot every iteration.
+        e::vcpu_vmwrite(slot, 0x4016, 0);
         // Poll the virtio backing-page queue every exit: writes (queue addresses, avail idx, notify)
         // land in the RW backing page without trapping, so service them here each iteration.
         if unsafe { VIRT_BASE } != 0 { unsafe { virtio_process_queue(rgn_va); } }
