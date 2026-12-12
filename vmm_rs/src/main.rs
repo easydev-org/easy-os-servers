@@ -464,6 +464,15 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
                         let by = core::ptr::read_volatile((buf + i) as *const u8);
                         core::ptr::write_volatile((dst_base + off + i) as *mut u8, by);
                     }
+                } else if req_type == 11 {
+                    // VIRTIO_BLK_T_GET_ID (FreeBSD calls this; "error getting device identifier:
+                    // 5" = EIO because we never filled it). Copy a 20-byte serial into the data
+                    // buffer (device writes here, F_WRITE set) so the ioctl succeeds.
+                    let id = b"easyos-vda-0000000001"; // 21 bytes incl implicit; pad to n
+                    for i in 0..n {
+                        let by = if i < id.len() { id[i] } else { 0u8 };
+                        core::ptr::write_volatile((buf + i) as *mut u8, by);
+                    }
                 }
                 off += n;
                 cur = next as u64;
