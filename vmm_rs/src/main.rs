@@ -444,6 +444,16 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
                 let by = core::ptr::read_volatile((src + i) as *const u8);
                 core::ptr::write_volatile((rgn_va + ((datap as usize) & 0x0fff_ffff) + i) as *mut u8, by);
             }
+            // DIAG: for the first request, show the ext4 magic at superblock offset 0x38 (0x53EF)
+            // from BOTH the disk source and the guest buffer we wrote, to prove the data path.
+            if VIRT_REQ_COUNT == 1 && sector == 2 {
+                let dmagic = core::ptr::read_volatile((src + 0x38) as *const u16);
+                let gbuf = rgn_va + ((datap as usize) & 0x0fff_ffff);
+                let gmagic = core::ptr::read_volatile((gbuf + 0x38) as *const u16);
+                e::log(0xBE70u64 | ((dmagic as u64 & 0xffff) << 16));
+                e::log(0xBE71u64 | ((gmagic as u64 & 0xffff) << 16));
+                e::log(0xBE72u64 | ((DISK_VA as u64 & 0xffff) << 16));
+            }
         } else if req_type == VIRTIO_BLK_T_OUT {
             let dst = DISK_VA + (sector as usize)*512;
             let n = datal as usize;
