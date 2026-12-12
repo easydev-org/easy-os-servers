@@ -434,15 +434,15 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
                 if fl & 1 == 0 { break; }
                 c2 = nx as u64; k += 1;
             }
-            e::log(0xBF00u64 | (((VIRT_REQ_COUNT as u64) & 0xffff) << 16));
-            e::log(0xBF01u64 | ((sector & 0xffff) << 16));
-            e::log(0xBF02u64 | (((sector>>16)&0xffff) << 16));
+            e::log(0xBE80u64 | (((VIRT_REQ_COUNT as u64) & 0xffff) << 16));
+            e::log(0xBE81u64 | ((sector & 0xffff) << 16));
+            e::log(0xBE82u64 | (((sector>>16)&0xffff) << 16));
             if databuf != usize::MAX {
-                e::log(0xBF03u64 | (((databuf as u64) & 0xffff) << 16));
+                e::log(0xBE83u64 | (((databuf as u64) & 0xffff) << 16));
                 let m0 = core::ptr::read_volatile((rgn_va + databuf + 0x80) as *const u32);
                 let fa = core::ptr::read_volatile((rgn_va + databuf + 0xE8) as *const u32);
-                e::log(0xBF04u64 | ((m0 as u64 & 0xffff) << 16));
-                e::log(0xBF05u64 | ((fa as u64 & 0xffff) << 16));
+                e::log(0xBE84u64 | ((m0 as u64 & 0xffff) << 16));
+                e::log(0xBE85u64 | ((fa as u64 & 0xffff) << 16));
             }
         }
         let mut off = 0usize;          // running byte offset into the disk image / payload
@@ -486,34 +486,6 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
                             e::log(0xBE9Au64 | ((first as u64 & 0xffff) << 16));
                             e::log(0xBE9Bu64 | ((off as u64 & 0xffff) << 16));
                         }
-                    }
-                    // DIAG: for the first data descriptor of the first 40 reads, log sector and the
-                    // first 4 bytes of the DISK source (what the guest SHOULD get). If a read whose
-                    // disk bytes are the ELF magic 0x7f454c46 still exec-fails, the fault is not the
-                    // data path. Tag 0xBE80(index)/0xBE81(sector)/0xBE82(disk dword)/0xBE83(guest dword).
-                    if off == 0 && sector == 0x88 {
-                        // Inode-table block 68. Inode 2's i_file_acl is at offset 104. Dump disk vs
-                        // guest dwords at several offsets (incl 0x68=104) to find any partial copy.
-                        let gb = rgn_va + ((addr as usize) & 0x0fff_ffff);
-                        let ri = |o: usize| -> u32 {
-                            let dd = core::ptr::read_volatile((src_base + o) as *const u32);
-                            let gg = core::ptr::read_volatile((gb + o) as *const u32);
-                            e::log(0xBE82u64 | (((dd as u64) & 0xffff) << 16));
-                            e::log(0xBE83u64 | (((gg as u64) & 0xffff) << 16));
-                            gg
-                        };
-                        e::log(0xBE80u64 | (((VIRT_REQ_COUNT as u64) & 0xffff) << 16));
-                        // Compare the ENTIRE 128-byte inode #2 (block offset 0x80..0x100).
-                        let mut mism = 0u32; let mut first = 0xffffu32;
-                        for o in (0x80..0x100).step_by(4) {
-                            let dd = core::ptr::read_volatile((src_base + o) as *const u32);
-                            let gg = core::ptr::read_volatile((gb + o) as *const u32);
-                            if dd != gg { mism += 1; if first==0xffff { first=o as u32; } }
-                        }
-                        e::log(0xBE95u64 | ((mism as u64 & 0xffff) << 16));
-                        e::log(0xBE96u64 | (((first as u64) & 0xffff) << 16));
-                        e::log(0xBE97u64 | ((total_len as u64 & 0xffff) << 16));
-                        let _ = ri;
                     }
                 } else if req_type == VIRTIO_BLK_T_OUT {
                     for i in 0..n {
