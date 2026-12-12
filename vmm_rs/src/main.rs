@@ -1093,7 +1093,10 @@ pub extern "C" fn _start() -> ! {
         if unsafe { VIRT_BASE } != 0 { unsafe { virtio_process_queue(rgn_va); } }
         // Virtio completion interrupt: if requests completed and the guest is ready (valid IDT,
         // interrupts enabled, and it programmed a vector for our GSI in the IOAPIC), inject it.
-        if unsafe { VIRT_IRQ_PENDING } != 0 && unsafe { PVH_MODE } {
+        // ENABLED FOR ALL GUESTS: the block queue services a request, then the guest's driver
+        // blocks in wait_for_completion until the used-ring is signalled by this interrupt. Without
+        // it Linux/FreeBSD/NetBSD all stall right after the first read.
+        if unsafe { VIRT_IRQ_PENDING } != 0 {
             let guest_if = (e::vcpu_vmread(slot, 0x6820) & (1<<9)) != 0;
             let idt_ok = e::vcpu_vmread(slot, 0x6818) != 0;
             let vec = unsafe { VIRT_IRQ_VECTOR };
