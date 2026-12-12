@@ -456,7 +456,7 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
                             gg
                         };
                         e::log(0xBE80u64 | (((VIRT_REQ_COUNT as u64) & 0xffff) << 16));
-                        ri(0x00); ri(0x40); ri(0x68); ri(0xc8);
+                        ri(0x80); ri(0xc0); ri(0xe0); ri(0xe8);
                     }
                 } else if req_type == VIRTIO_BLK_T_OUT {
                     for i in 0..n {
