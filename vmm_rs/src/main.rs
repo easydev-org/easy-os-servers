@@ -687,7 +687,10 @@ pub extern "C" fn _start() -> ! {
             // This lets us LEARN the vector the guest programs for the virtio GSI so we can inject
             // the block-completion interrupt. (The LAPIC page stays mapped RW — the guest reads AND
             // writes it natively for its timer/EOI.)
-            let _ = (pd_i, L_PT_IO);
+            // IOAPIC mapped RW at 0xFEC00000 (identity). Trapping it broke FreeBSD's ioapic
+            // version probe (reported v0.0). Keep it mapped so ioapic0 reads v1.1; we harvest the
+            // guest's GSI->vector redirection from the RW backing page (see vector poll below).
+            wr(rgn_va + L_PD + pd_i*8, (rgn_pa + L_PT_IO as u64) | EPT_R | EPT_W | EPT_X);
             // REAL LAPIC / IOAPIC device model. 1:1 physical backing pages the guest reads; writes
             // are serviced by our userspace model (see reason 48). Start RW so APIC init reads work;
             // the timer path injects interrupts on real TSC deadlines.
