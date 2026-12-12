@@ -417,13 +417,25 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
         }
         let src_base = DISK_VA + (sector as usize)*512;
         let dst_base = DISK_VA + (sector as usize)*512;
-        // DIAG: for the inode-table read (sector 0x88), log the raw (unmasked) first data
-        // descriptor GPA so we can see if it exceeds the 256 MiB EPT window (0x10000000).
+        // DIAG: dump the FULL descriptor chain for the inode-table read (sector 0x88): each
+        // desc addr/len/flags, so we can see whether there are multiple data descs and whether
+        // the status descriptor is misdetected. Tags: BEx0=idx,BEx1=addrLo,BEx2=len,BEx3=flags.
         if sector == 0x88 && VIRT_REQ_COUNT <= 200 {
-            let p0 = gread(rgn_va, qdesc + hnext as u64*16, 8); // first data desc addr
-            e::log(0xBEAAu64 | (((p0 & 0xffff) as u64) << 16));
-            e::log(0xBEABu64 | ((((p0>>16) & 0xffff) as u64) << 16));
-            e::log(0xBEACu64 | ((((p0>>32) & 0xffff) as u64) << 16));
+            let mut c2 = head as u64; let mut k = 0u32;
+            loop {
+                if k > 8 { break; }
+                let de = qdesc + c2*16;
+                let a = gread(rgn_va, de, 8);
+                let l = gread(rgn_va, de+8, 4) as u32;
+                let fl= gread(rgn_va, de+12, 2) as u16;
+                let nx= gread(rgn_va, de+14, 2) as u16;
+                e::log(0xBEF0u64 | (((k as u64) & 0xffff) << 16));
+                e::log(0xBEF1u64 | (((a & 0xffff) as u64) << 16));
+                e::log(0xBEF2u64 | ((l as u64 & 0xffff) << 16));
+                e::log(0xBEF3u64 | (((fl as u64) & 0xffff) << 16));
+                if fl & 1 == 0 { break; }
+                c2 = nx as u64; k += 1;
+            }
         }
         let mut off = 0usize;          // running byte offset into the disk image / payload
         statusp = 0;
