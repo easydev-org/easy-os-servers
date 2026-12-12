@@ -2033,16 +2033,16 @@ pub extern "C" fn _start() -> ! {
                         }
                     }
                     else if !guest_if { /* IF=0: do not inject (would be a rejected VM-entry) */ }
-                    else {
-                    if dl != 0 && now.wrapping_sub(dl) < (1u64 << 63) {
+                    else if dl != 0 && now.wrapping_sub(dl) < (1u64 << 63) {
+                        // TSC-deadline timer actually due: deliver its vector ONCE and clear the
+                        // deadline. We must NOT re-inject the timer vector on every preemption
+                        // exit: that "storm" occupies the single VM-entry interrupt-info field and
+                        // STARVES the virtio completion IRQ (vector 0x20), deadlocking the guest in
+                        // wait_for_completion after its first disk read. Linux re-arms 0x6e0 after
+                        // each tick, so delivering only when due still produces correct periodic
+                        // ticks.
                         e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | wake);
                         unsafe { TSC_DEADLINE = 0; }
-                    } else if e::vcpu_vmread(slot, 0x6818) != 0 {
-                        // Deliver a timer tick on EVERY preemption-timer exit (when the guest has an
-                        // IDT). This guarantees jiffies advance even inside RCU/delay spins that
-                        // need a tick to make progress. wake = the guest's real LVT timer vector.
-                        e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | wake);
-                    }
                     }
                 }
                 if cnt_oth % 5000 == 0 {
