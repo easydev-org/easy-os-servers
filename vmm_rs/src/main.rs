@@ -2215,8 +2215,8 @@ pub extern "C" fn _start() -> ! {
                 unsafe { VIRT_IRQ_PENDING = 0; VIRT_INJ_OK = VIRT_INJ_OK.wrapping_add(1); }
             }
         }
-        // Periodic PVH completion-path visibility: pending / injected / vector / guest IF.
-        if unsafe { PVH_MODE } && n % 8000 == 0 {
+        // Completion-path visibility (ALL guests): pending / injected / vector / guest IF / LAPIC.
+        if n % 8000 == 0 {
             e::log(0xBE70u64 | ((unsafe { VIRT_IRQ_PENDING } as u64 & 0xffff) << 16));
             e::log(0xBE71u64 | ((unsafe { VIRT_INJ_OK } as u64 & 0xffff) << 16));
             e::log(0xBE72u64 | ((unsafe { VIRT_IRQ_VECTOR } as u64 & 0xffff) << 16));
