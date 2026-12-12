@@ -1208,8 +1208,8 @@ pub extern "C" fn _start() -> ! {
         // (SEL,IOWIN) pair each exit; when SEL corresponds to a GSI-10 low word, remember vector.
         if unsafe { PVH_MODE } {
             let io = rgn_va + 0x0FE05000;
-            let sel = core::ptr::read_volatile((io + 0x00) as *const u32) & 0xff;
-            let win = core::ptr::read_volatile((io + 0x10) as *const u32);
+            let sel = unsafe { core::ptr::read_volatile((io + 0x00) as *const u32) } & 0xff;
+            let win = unsafe { core::ptr::read_volatile((io + 0x10) as *const u32) };
             // PIN 10 low word index = 0x10 + 2*10 = 0x24. Accept any even RTE index and record
             // the last low-word vector seen (FreeBSD uses GSI 10; harmless if another pin).
             if sel >= 0x10 && (sel & 1) == 0 {
