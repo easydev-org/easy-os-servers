@@ -539,7 +539,7 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
             // POST-COPY: relocate the first data buffer's GPA is no longer in scope here, so
             // re-derive it from the header chain, then read inode2 mode (buf+0x80) + file_acl
             // (buf+0xE8) for the inode-table read (sector 0x88). This is what the GUEST sees.
-            if sector == 0x88 || sector == 0x136c || sector == 0x288 || sector == 0x2a4 || sector == 0x2a6 || sector == 0x2a8 {
+            if sector == 0x88 || sector == 0x136c || sector == 0x288 || sector == 0x2a4 || sector == 0x2a6 || sector == 0x2a8 || sector == 0x928 {
                 let de = qdesc + hnext as u64*16;
                 let a = gread(rgn_va, de, 8);
                 let db = (a as usize) & 0x0fff_ffff;
