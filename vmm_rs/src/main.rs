@@ -413,7 +413,7 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
             e::log(0xBE40u64 | (((VIRT_REQ_COUNT as u64) & 0xffff) << 16));
             e::log(0xBE41u64 | ((req_type as u64 & 0xffff) << 16));
             e::log(0xBE42u64 | ((sector & 0xffff) << 16));
-            e::log(0xBE43u64 | ((hflags & 0xffff) << 16)); // header desc flags (F_INDIRECT=0x4?)
+            e::log(0xBE43u64 | (((hflags as u64) & 0xffff) << 16)); // header desc flags (F_INDIRECT=0x4?)
         }
         let src_base = DISK_VA + (sector as usize)*512;
         let dst_base = DISK_VA + (sector as usize)*512;
