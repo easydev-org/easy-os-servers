@@ -417,6 +417,14 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
         }
         let src_base = DISK_VA + (sector as usize)*512;
         let dst_base = DISK_VA + (sector as usize)*512;
+        // DIAG: for the inode-table read (sector 0x88), log the raw (unmasked) first data
+        // descriptor GPA so we can see if it exceeds the 256 MiB EPT window (0x10000000).
+        if sector == 0x88 && VIRT_REQ_COUNT <= 200 {
+            let p0 = gread(rgn_va, qdesc + hnext as u64*16, 8); // first data desc addr
+            e::log(0xBEAAu64 | (((p0 & 0xffff) as u64) << 16));
+            e::log(0xBEABu64 | ((((p0>>16) & 0xffff) as u64) << 16));
+            e::log(0xBEACu64 | ((((p0>>32) & 0xffff) as u64) << 16));
+        }
         let mut off = 0usize;          // running byte offset into the disk image / payload
         statusp = 0;
         if hflags & 1 != 0 {
