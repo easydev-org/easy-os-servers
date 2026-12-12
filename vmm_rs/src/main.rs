@@ -1221,12 +1221,17 @@ pub extern "C" fn _start() -> ! {
         // 0xFEC00000; IOREGSEL is at +0x00 and IOWIN at +0x10. When the guest programs the RTE
         // low word for our GSI it writes SEL=<0x10+2*gsi> then IOWIN=<vector|flags>. Snapshot the
         // (SEL,IOWIN) pair each exit; when SEL corresponds to a GSI-10 low word, remember vector.
-        if unsafe { PVH_MODE } {
+        {
             let io = rgn_va + 0x0FE05000;
             let sel = unsafe { core::ptr::read_volatile((io + 0x00) as *const u32) } & 0xff;
             let win = unsafe { core::ptr::read_volatile((io + 0x10) as *const u32) };
+            // DIAG: log every even-RTE (SEL,IOWIN) snapshot so we see what Linux programs.
+            if sel >= 0x10 && (sel & 1) == 0 && win != 0 {
+                e::log(0xBE60u64 | ((sel as u64 & 0xffff) << 16));
+                e::log(0xBE61u64 | ((win as u64 & 0xffff) << 16));
+            }
             // PIN 10 low word index = 0x10 + 2*10 = 0x24. Accept any even RTE index and record
-            // the last low-word vector seen (FreeBSD uses GSI 10; harmless if another pin).
+            // the last low-word vector seen (harmless if another pin).
             if sel >= 0x10 && (sel & 1) == 0 {
                 let v = win & 0xff;
                 if v >= 0x20 && v < 0xff {
