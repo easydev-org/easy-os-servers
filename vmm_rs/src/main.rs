@@ -440,19 +440,23 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
                         let by = core::ptr::read_volatile((src_base + off + i) as *const u8);
                         core::ptr::write_volatile((buf + i) as *mut u8, by);
                     }
-                    // DIAG: count 0xCCCCCCCC dwords copied in this read; a correct disk read
-                    // should contain none. Tag 0xBE98(range)=first_request, 0xBE99=poison_dwords.
-                    if VIRT_REQ_COUNT <= 8 {
-                        let mut pc = 0u32;
-                        let mut i = 0usize;
-                        while i + 4 <= n {
-                            let dv = core::ptr::read_volatile((buf + i) as *const u32);
-                            if dv == 0xCCCC_CCCC { pc += 1; }
-                            i += 4;
+                    // DIAG: full byte-for-byte compare disk payload vs what landed in the guest
+                    // buffer for THIS descriptor. If any bytes differ, the scatter address is
+                    // wrong. Log sector + first differing offset for any read with a mismatch
+                    // (up to the first 40 requests). Tags: BE98=req,BE99=sector,BE9A=first_diff.
+                    if VIRT_REQ_COUNT <= 40 {
+                        let mut first = 0xffff_ffffu32;
+                        for i in 0..n {
+                            let dv = core::ptr::read_volatile((src_base + off + i) as *const u8);
+                            let gv = core::ptr::read_volatile((buf + i) as *const u8);
+                            if dv != gv { first = i as u32; break; }
                         }
-                        e::log(0xBE98u64 | (((VIRT_REQ_COUNT as u64) & 0xffff) << 16));
-                        e::log(0xBE99u64 | ((sector & 0xffff) << 16));
-                        e::log(0xBE9Au64 | ((pc as u64 & 0xffff) << 16));
+                        if first != 0xffff_ffff {
+                            e::log(0xBE98u64 | (((VIRT_REQ_COUNT as u64) & 0xffff) << 16));
+                            e::log(0xBE99u64 | ((sector & 0xffff) << 16));
+                            e::log(0xBE9Au64 | ((first as u64 & 0xffff) << 16));
+                            e::log(0xBE9Bu64 | ((off as u64 & 0xffff) << 16));
+                        }
                     }
                     // DIAG: for the first data descriptor of the first 40 reads, log sector and the
                     // first 4 bytes of the DISK source (what the guest SHOULD get). If a read whose
