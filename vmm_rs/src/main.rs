@@ -413,7 +413,13 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
             e::log(0xBE40u64 | (((VIRT_REQ_COUNT as u64) & 0xffff) << 16));
             e::log(0xBE41u64 | ((req_type as u64 & 0xffff) << 16));
             e::log(0xBE42u64 | ((sector & 0xffff) << 16));
-            e::log(0xBE43u64 | (((hflags as u64) & 0xffff) << 16)); // header desc flags (F_INDIRECT=0x4?)
+            e::log(0xBE43u64 | (((hflags as u64) & 0xffff) << 16));
+            // For GET_ID: log the data-desc length so we know the buffer size FreeBSD expects.
+            if req_type == 11 {
+                let de = qdesc + hnext as u64*16;
+                let dl = gread(rgn_va, de+8, 4) as u32;
+                e::log(0xBE44u64 | ((dl as u64 & 0xffff) << 16));
+            }
         }
         let src_base = DISK_VA + (sector as usize)*512;
         let dst_base = DISK_VA + (sector as usize)*512;
