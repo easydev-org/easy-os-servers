@@ -465,6 +465,16 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
             }
         }
         total_len = off as u32;
+        // DIAG: log EVERY read request's sector and bytes-per-request, plus how many data
+        // descriptors were seen. A read that copied 0 bytes (or fewer than expected) when the
+        // guest expected data would explain 0xCC poison in the inode table.
+        if VIRT_REQ_COUNT <= 64 {
+            e::log(0xBE90u64 | (((VIRT_REQ_COUNT as u64) & 0xffff) << 16));
+            e::log(0xBE91u64 | ((sector & 0xffff) << 16));
+            e::log(0xBE92u64 | ((total_len as u64 & 0xffff) << 16));
+            e::log(0xBE93u64 | ((req_type as u64 & 0xffff) << 16));
+            e::log(0xBE94u64 | ((hflags as u64 & 0xffff) << 16));
+        }
         if statusp != 0 { core::ptr::write_volatile((rgn_va + ((statusp as usize) & 0x0fff_ffff)) as *mut u8, 0); }
         let used_slot = (gread(rgn_va, used+2, 2) as u16) as u64;
         gwrite(rgn_va, used + 4 + (used_slot % qnum as u64)*8, 4, head as u64);
