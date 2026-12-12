@@ -466,11 +466,17 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
         let used_slot = (gread(rgn_va, used+2, 2) as u16) as u64;
         gwrite(rgn_va, used + 4 + (used_slot % qnum as u64)*8, 4, head as u64);
         gwrite(rgn_va, used + 4 + (used_slot % qnum as u64)*8 + 4, 4, total_read as u64);
-        // A request completed: signal a virtio completion interrupt (unless suppressed by the
-        // device's InterruptStatus/ACK or the guest masked this GSI). We bump a counter and let
-        // the main loop inject the vector when the guest is ready (IF=1, IDT valid).
-        VIRT_IRQ_PENDING = VIRT_IRQ_PENDING.wrapping_add(1);
+        // A request completed: bump the used-ring index.
         gwrite(rgn_va, used + 2, 2, used_slot.wrapping_add(1) as u64);
+        // Set InterruptStatus (0x60) bit0 "used ring updated" IN THE BACKING PAGE. The virtio-mmio
+        // page is EPT-mapped RW, so the guest's ISR reads 0x60 NATIVELY (no trap) — if we leave it
+        // 0 the driver's vm_interrupt() returns IRQ_NONE and NEVER drains the used ring, so the
+        // block request's wait_for_completion sleeps forever (the exact stall: one read, then idle).
+        // The guest ACKs by writing InterruptACK (0x64) natively; we re-assert bit0 on each
+        // completion, which is harmless (a stuck set bit just means the ISR always re-checks).
+        core::ptr::write_volatile((b + 0x60) as *mut u32, 1u32);
+        // Signal the completion interrupt; the main loop injects the learned vector.
+        VIRT_IRQ_PENDING = VIRT_IRQ_PENDING.wrapping_add(1);
         VIRT_LAST_AVAIL = VIRT_LAST_AVAIL.wrapping_add(1);
     }
 }
