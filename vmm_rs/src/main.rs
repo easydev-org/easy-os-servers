@@ -440,6 +440,20 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
                         let by = core::ptr::read_volatile((src_base + off + i) as *const u8);
                         core::ptr::write_volatile((buf + i) as *mut u8, by);
                     }
+                    // DIAG: count 0xCCCCCCCC dwords copied in this read; a correct disk read
+                    // should contain none. Tag 0xBE98(range)=first_request, 0xBE99=poison_dwords.
+                    if VIRT_REQ_COUNT <= 8 {
+                        let mut pc = 0u32;
+                        let mut i = 0usize;
+                        while i + 4 <= n {
+                            let dv = core::ptr::read_volatile((buf + i) as *const u32);
+                            if dv == 0xCCCC_CCCC { pc += 1; }
+                            i += 4;
+                        }
+                        e::log(0xBE98u64 | (((VIRT_REQ_COUNT as u64) & 0xffff) << 16));
+                        e::log(0xBE99u64 | ((sector & 0xffff) << 16));
+                        e::log(0xBE9Au64 | ((pc as u64 & 0xffff) << 16));
+                    }
                     // DIAG: for the first data descriptor of the first 40 reads, log sector and the
                     // first 4 bytes of the DISK source (what the guest SHOULD get). If a read whose
                     // disk bytes are the ELF magic 0x7f454c46 still exec-fails, the fault is not the
