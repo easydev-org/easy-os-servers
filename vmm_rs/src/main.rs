@@ -530,6 +530,11 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
                 }
             }
         }
+        // DIAG: for GET_ID, log statusp (should be nonzero) and the status byte we write.
+        if VIRT_REQ_COUNT <= 8 && req_type == 11 {
+            e::log(0xBE48u64 | ((statusp & 0xffff) << 16));
+            e::log(0xBE49u64 | ((((statusp>>32) & 0xffff)) << 16));
+        }
         if statusp != 0 { core::ptr::write_volatile((rgn_va + ((statusp as usize) & 0x0fff_ffff)) as *mut u8, 0); }
         let used_slot = (gread(rgn_va, used+2, 2) as u16) as u64;
         gwrite(rgn_va, used + 4 + (used_slot % qnum as u64)*8, 4, head as u64);
