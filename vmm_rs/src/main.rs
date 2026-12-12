@@ -283,6 +283,11 @@ unsafe fn ioapic_access(rgn_va: usize, off: u64, is_write: bool, val: u32) -> u3
     let idx = (IOAPIC_SEL & 0xff) as usize;
     if is_write {
         if idx < IOAPIC_REG.len() { IOAPIC_REG[idx] = val; }
+        // DIAG (tag 0xBE, shown by the kernel log filter): log redirection-table writes.
+        if idx >= 0x10 {
+            e::log(0xBE20u64 | (((idx as u64) & 0xffff) << 16));
+            e::log(0xBE21u64 | ((val as u64 & 0xffff) << 16));
+        }
         // Redirection-table LOW word for pin n is index 0x10 + 2*n. Bits 0..7 = vector.
         if idx >= 0x10 && (idx & 1) == 0 {
             let pin = ((idx - 0x10) / 2) as u32;
@@ -589,10 +594,12 @@ pub extern "C" fn _start() -> ! {
             let pd_i = ((base_i >> 21) & 0x1ff) as usize;
             wr(rgn_va + EPT_PDPT + pdpt_i*8, (rgn_pa + L_PD as u64) | EPT_R | EPT_W | EPT_X);
             wr(rgn_va + L_PD + pd_l*8, (rgn_pa + L_PT as u64) | EPT_R | EPT_W | EPT_X);
-            // IOAPIC stays MAPPED (RW) — trapping it regressed the device version/attach. We read
-            // the guest's programmed redirection vector back out of the backing page instead (see
-            // the IOAPIC vector poll in the main loop).
-            wr(rgn_va + L_PD + pd_i*8, (rgn_pa + L_PT_IO as u64) | EPT_R | EPT_W | EPT_X);
+            // IOAPIC (0xFEC00000) is left UNMAPPED in EPT (pd_i slot stays 0) so every access traps
+            // to reason 48, where handle_ioapic_mov() models IOREGSEL/IOWIN + the redirection table.
+            // This lets us LEARN the vector the guest programs for the virtio GSI so we can inject
+            // the block-completion interrupt. (The LAPIC page stays mapped RW — the guest reads AND
+            // writes it natively for its timer/EOI.)
+            let _ = (pd_i, L_PT_IO);
             // REAL LAPIC / IOAPIC device model. 1:1 physical backing pages the guest reads; writes
             // are serviced by our userspace model (see reason 48). Start RW so APIC init reads work;
             // the timer path injects interrupts on real TSC deadlines.
