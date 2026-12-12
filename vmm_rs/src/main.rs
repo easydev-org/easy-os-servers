@@ -2006,43 +2006,28 @@ pub extern "C" fn _start() -> ! {
                     let lapic_lvt = unsafe { core::ptr::read_volatile((rgn_va + 0x0FE03000 + 0x320) as *const u32) };
                     let pvh_timer_ready = (lapic_svr & (1 << 8)) != 0 && (lapic_lvt & (1 << 16)) == 0;
                     let guest_idt_ok = e::vcpu_vmread(slot, 0x6818) != 0;
-                    if unsafe { PVH_MODE } {
-                        // PVH timer delivery, PACED. FreeBSD registers the LAPIC as its event
-                        // timer and, once attached, idles in HLT waiting for periodic ticks
-                        // ("Timecounters tick every 10.000 msec"). The earlier one-shot model
-                        // fired once and stopped; a naive fire-every-period stormed the VMCS and
-                        // produced VM-entry failures (reason 33). So: deliver exactly one tick
-                        // per ~10 ms of HOST time, only when the LAPIC is enabled + unmasked, the
-                        // guest has a valid IDT, and interrupts are enabled in the guest (IF=1).
-                        // Rate: 100 Hz = every 29_000_000 host TSC ticks at the 2.9 GHz we
-                        // advertise. The vector is the guest's own LVT timer vector.
+                    {
+                        // UNIFIED paced timer delivery for ALL guests (Linux/FreeBSD/NetBSD).
+                        // Deliver exactly one timer tick per ~10 ms of HOST time to the guest's
+                        // own LVT timer vector, only when the LAPIC is enabled + unmasked, the
+                        // guest has a valid IDT, and interrupts are enabled (IF=1). Plus honor a
+                        // TSC-deadline when it is actually due. This gives the scheduler/idle/callout
+                        // code forward progress without the storm that starved the virtio IRQ.
+                        // 100 Hz = 29_000_000 host-TSC ticks at the 2.9 GHz we advertise.
                         const TICK_TSC: u64 = 29_000_000;
-                        let pvh_vec = (lapic_lvt & 0xff) as u64;
+                        let tvec = (lapic_lvt & 0xff) as u64;
                         if guest_if && guest_idt_ok && pvh_timer_ready
-                            && pvh_vec >= 0x20 && pvh_vec < 0xff {
-                            // TSC-deadline armed by the guest: honor it exactly when due.
+                            && tvec >= 0x20 && tvec < 0xff
+                            && e::vcpu_vmread(slot, 0x4016) & (1u64<<31) == 0 {
                             if dl != 0 && now.wrapping_sub(dl) < (1u64 << 63) {
-                                e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | pvh_vec);
+                                e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | tvec);
                                 unsafe { TSC_DEADLINE = 0; }
                                 last_tick_tsc = now;
                             } else if now.wrapping_sub(last_tick_tsc) >= TICK_TSC {
-                                // Periodic 100 Hz tick so an idle HLT loop makes progress.
-                                e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | pvh_vec);
+                                e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | tvec);
                                 last_tick_tsc = now;
                             }
                         }
-                    }
-                    else if !guest_if { /* IF=0: do not inject (would be a rejected VM-entry) */ }
-                    else if dl != 0 && now.wrapping_sub(dl) < (1u64 << 63) {
-                        // TSC-deadline timer actually due: deliver its vector ONCE and clear the
-                        // deadline. We must NOT re-inject the timer vector on every preemption
-                        // exit: that "storm" occupies the single VM-entry interrupt-info field and
-                        // STARVES the virtio completion IRQ (vector 0x20), deadlocking the guest in
-                        // wait_for_completion after its first disk read. Linux re-arms 0x6e0 after
-                        // each tick, so delivering only when due still produces correct periodic
-                        // ticks.
-                        e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | wake);
-                        unsafe { TSC_DEADLINE = 0; }
                     }
                 }
                 if cnt_oth % 5000 == 0 {
