@@ -392,21 +392,31 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
         let head = gread(rgn_va, avail + 4 + slot*2, 2) as u16;
         let mut d = head as u64;
         let mut hdr: u64 = 0; let mut datap: u64 = 0; let mut datal: u32 = 0; let mut statusp: u64 = 0;
-        let mut idx = 0u32; let mut total_read = 0u32;
+        // Walk the descriptor chain and classify BY POSITION, not by the F_WRITE flag:
+        //   desc[0]            = request header (type@sector)  -- device READS it
+        //   desc[1..n-1]       = data buffer(s)                -- for a READ the device WRITES here
+        //                                                          (so F_WRITE/bit1 IS SET — a
+        //                                                          flag-based "not write = data"
+        //                                                          test misclassified it as status
+        //                                                          and copied ZERO bytes!)
+        //   desc[n-1]          = 1-byte status                 -- device WRITES 0 = OK
+        let mut descs: [(u64,u32,u16); 8] = [(0,0,0); 8];
+        let mut cnt = 0usize;
         loop {
             let de = qdesc + d*16;
             let addr = gread(rgn_va, de, 8);
             let len  = gread(rgn_va, de+8, 4) as u32;
             let flags= gread(rgn_va, de+12, 2) as u16;
             let next = gread(rgn_va, de+14, 2) as u16;
-            let is_write = (flags & 2) != 0;
-            if idx == 0 { hdr = addr; }
-            else if !is_write && datap == 0 { datap = addr; datal = len; }
-            else if is_write { statusp = addr; }
-            total_read += len;
-            if flags & 1 == 0 { break; }
-            d = next as u64; idx += 1;
+            if cnt < descs.len() { descs[cnt] = (addr, len, flags); cnt += 1; }
+            if flags & 1 == 0 { break; } // no F_NEXT -> end of chain
+            d = next as u64;
         }
+        if cnt < 2 { VIRT_LAST_AVAIL = VIRT_LAST_AVAIL.wrapping_add(1); continue; }
+        let hdr = descs[0].0;
+        if cnt >= 3 { datap = descs[1].0; datal = descs[1].1; }
+        statusp = descs[cnt-1].0;
+        let total_read = if cnt >= 3 { datal } else { 0 };
         let req_type = gread(rgn_va, hdr, 4) as u32;
         let sector   = gread(rgn_va, hdr+8, 8);
         // DIAG: count + log the first few block requests so we can see whether GEOM is issuing
@@ -422,8 +432,9 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
         const VIRTIO_BLK_T_IN: u32 = 0;
         const VIRTIO_BLK_T_OUT: u32 = 1;
         if req_type == VIRTIO_BLK_T_IN {
+            // READ: copy `datal` bytes from the disk image into the guest data buffer.
             let src = DISK_VA + (sector as usize)*512;
-            let n = (datal as usize).min((total_read.saturating_sub(16+1)) as usize);
+            let n = datal as usize;
             for i in 0..n {
                 let by = core::ptr::read_volatile((src + i) as *const u8);
                 core::ptr::write_volatile((rgn_va + ((datap as usize) & 0x0fff_ffff) + i) as *mut u8, by);
