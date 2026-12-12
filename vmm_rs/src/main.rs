@@ -456,7 +456,17 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
                             gg
                         };
                         e::log(0xBE80u64 | (((VIRT_REQ_COUNT as u64) & 0xffff) << 16));
-                        ri(0x80); ri(0xc0); ri(0xe0); ri(0xe8);
+                        // Compare the ENTIRE 128-byte inode #2 (block offset 0x80..0x100).
+                        let mut mism = 0u32; let mut first = 0xffffu32;
+                        for o in (0x80..0x100).step_by(4) {
+                            let dd = core::ptr::read_volatile((src_base + o) as *const u32);
+                            let gg = core::ptr::read_volatile((gb + o) as *const u32);
+                            if dd != gg { mism += 1; if first==0xffff { first=o as u32; } }
+                        }
+                        e::log(0xBE95u64 | ((mism as u64 & 0xffff) << 16));
+                        e::log(0xBE96u64 | (((first as u64) & 0xffff) << 16));
+                        e::log(0xBE97u64 | ((total_len as u64 & 0xffff) << 16));
+                        let _ = ri;
                     }
                 } else if req_type == VIRTIO_BLK_T_OUT {
                     for i in 0..n {
