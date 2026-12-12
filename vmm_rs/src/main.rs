@@ -421,7 +421,7 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
         // desc addr/len/flags, so we can see whether there are multiple data descs and whether
         // the status descriptor is misdetected. Tags: BEx0=idx,BEx1=addrLo,BEx2=len,BEx3=flags.
         if sector == 0x88 && VIRT_REQ_COUNT <= 200 {
-            let mut c2 = head as u64; let mut k = 0u32;
+            let mut c2 = head as u64; let mut k = 0u32; let mut databuf = usize::MAX;
             loop {
                 if k > 8 { break; }
                 let de = qdesc + c2*16;
@@ -429,12 +429,19 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
                 let l = gread(rgn_va, de+8, 4) as u32;
                 let fl= gread(rgn_va, de+12, 2) as u16;
                 let nx= gread(rgn_va, de+14, 2) as u16;
+                if k > 0 && (fl & 2) != 0 && (fl & 1) != 0 { databuf = (a as usize) & 0x0fff_ffff; }
                 e::log(0xBEF0u64 | (((k as u64) & 0xffff) << 16));
                 e::log(0xBEF1u64 | (((a & 0xffff) as u64) << 16));
                 e::log(0xBEF2u64 | ((l as u64 & 0xffff) << 16));
                 e::log(0xBEF3u64 | (((fl as u64) & 0xffff) << 16));
                 if fl & 1 == 0 { break; }
                 c2 = nx as u64; k += 1;
+            }
+            // After the copy above, read file_acl offset (0xE8) from the data buffer we filled.
+            if databuf != usize::MAX {
+                let fv = core::ptr::read_volatile((rgn_va + databuf + 0xE8) as *const u32);
+                e::log(0xBEF4u64 | ((fv as u64 & 0xffff) << 16));
+                e::log(0xBEF5u64 | (((fv >> 16) as u64 & 0xffff) << 16));
             }
         }
         let mut off = 0usize;          // running byte offset into the disk image / payload
