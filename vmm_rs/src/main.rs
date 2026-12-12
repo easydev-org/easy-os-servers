@@ -417,34 +417,6 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
         }
         let src_base = DISK_VA + (sector as usize)*512;
         let dst_base = DISK_VA + (sector as usize)*512;
-        // DIAG: dump the FULL descriptor chain for the inode-table read (sector 0x88): each
-        // desc addr/len/flags, so we can see whether there are multiple data descs and whether
-        // the status descriptor is misdetected. Tags: BEx0=idx,BEx1=addrLo,BEx2=len,BEx3=flags.
-        if VIRT_REQ_COUNT <= 60 {
-            // For EVERY read request, log sector + data-buffer GPA + the dword at buf+0x80
-            // (inode-2 mode if this block is the inode table) + dword at buf+0xE8 (file_acl).
-            let mut c2 = head as u64; let mut k = 0u32; let mut databuf = usize::MAX;
-            loop {
-                if k > 8 { break; }
-                let de = qdesc + c2*16;
-                let a = gread(rgn_va, de, 8);
-                let fl= gread(rgn_va, de+12, 2) as u16;
-                let nx= gread(rgn_va, de+14, 2) as u16;
-                if k > 0 && (fl & 2) != 0 && (fl & 1) != 0 && databuf==usize::MAX { databuf = (a as usize) & 0x0fff_ffff; }
-                if fl & 1 == 0 { break; }
-                c2 = nx as u64; k += 1;
-            }
-            e::log(0xBE80u64 | (((VIRT_REQ_COUNT as u64) & 0xffff) << 16));
-            e::log(0xBE81u64 | ((sector & 0xffff) << 16));
-            e::log(0xBE82u64 | (((sector>>16)&0xffff) << 16));
-            if databuf != usize::MAX {
-                e::log(0xBE83u64 | (((databuf as u64) & 0xffff) << 16));
-                let m0 = core::ptr::read_volatile((rgn_va + databuf + 0x80) as *const u32);
-                let fa = core::ptr::read_volatile((rgn_va + databuf + 0xE8) as *const u32);
-                e::log(0xBE84u64 | ((m0 as u64 & 0xffff) << 16));
-                e::log(0xBE85u64 | ((fa as u64 & 0xffff) << 16));
-            }
-        }
         let mut off = 0usize;          // running byte offset into the disk image / payload
         statusp = 0;
         if hflags & 1 != 0 {
@@ -505,8 +477,22 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
             e::log(0xBE90u64 | (((VIRT_REQ_COUNT as u64) & 0xffff) << 16));
             e::log(0xBE91u64 | ((sector & 0xffff) << 16));
             e::log(0xBE92u64 | ((total_len as u64 & 0xffff) << 16));
-            e::log(0xBE93u64 | ((req_type as u64 & 0xffff) << 16));
-            e::log(0xBE94u64 | ((hflags as u64 & 0xffff) << 16));
+            // POST-COPY: relocate the first data buffer's GPA is no longer in scope here, so
+            // re-derive it from the header chain, then read inode2 mode (buf+0x80) + file_acl
+            // (buf+0xE8) for the inode-table read (sector 0x88). This is what the GUEST sees.
+            if sector == 0x88 {
+                let mut c2 = hnext as u64; let mut db = usize::MAX;
+                let de = qdesc + c2*16;
+                let a = gread(rgn_va, de, 8);
+                db = (a as usize) & 0x0fff_ffff;
+                if db != usize::MAX {
+                    let m0 = core::ptr::read_volatile((rgn_va + db + 0x80) as *const u32);
+                    let fa = core::ptr::read_volatile((rgn_va + db + 0xE8) as *const u32);
+                    e::log(0xBE95u64 | (((db as u64) & 0xffff) << 16));
+                    e::log(0xBE96u64 | ((m0 as u64 & 0xffff) << 16));
+                    e::log(0xBE97u64 | ((fa as u64 & 0xffff) << 16));
+                }
+            }
         }
         if statusp != 0 { core::ptr::write_volatile((rgn_va + ((statusp as usize) & 0x0fff_ffff)) as *mut u8, 0); }
         let used_slot = (gread(rgn_va, used+2, 2) as u16) as u64;
