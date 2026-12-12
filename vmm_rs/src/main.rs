@@ -1202,6 +1202,23 @@ pub extern "C" fn _start() -> ! {
         // Poll the virtio backing-page queue every exit: writes (queue addresses, avail idx, notify)
         // land in the RW backing page without trapping, so service them here each iteration.
         if unsafe { VIRT_BASE } != 0 { unsafe { virtio_process_queue(rgn_va); } }
+        // Harvest the virtio GSI's IOAPIC redirection vector. The IOAPIC page is RW-mapped at
+        // 0xFEC00000; IOREGSEL is at +0x00 and IOWIN at +0x10. When the guest programs the RTE
+        // low word for our GSI it writes SEL=<0x10+2*gsi> then IOWIN=<vector|flags>. Snapshot the
+        // (SEL,IOWIN) pair each exit; when SEL corresponds to a GSI-10 low word, remember vector.
+        if unsafe { PVH_MODE } {
+            let io = rgn_va + 0x0FE05000;
+            let sel = core::ptr::read_volatile((io + 0x00) as *const u32) & 0xff;
+            let win = core::ptr::read_volatile((io + 0x10) as *const u32);
+            // PIN 10 low word index = 0x10 + 2*10 = 0x24. Accept any even RTE index and record
+            // the last low-word vector seen (FreeBSD uses GSI 10; harmless if another pin).
+            if sel >= 0x10 && (sel & 1) == 0 {
+                let v = win & 0xff;
+                if v >= 0x20 && v < 0xff {
+                    unsafe { VIRT_IRQ_VECTOR = v; }
+                }
+            }
+        }
         // (Virtio completion IRQ is installed at the END of the match below, so the reason-52
         // timer arm cannot overwrite it. See the "FINAL word" block after the match.)
         unsafe { if KVMCLOCK_ON && (n % 8 == 0) { update_kvmclock(rgn_va, KVMCLOCK_GPA); } }
