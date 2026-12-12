@@ -144,6 +144,8 @@ static mut IOAPIC_REG: [u32; 0x40] = [0; 0x40];
 static mut VIRT_IRQ_PENDING: u32 = 0;  // number of completed requests awaiting an IRQ injection
 static mut VIRT_GSI: u32 = 10;         // GSI the virtio-mmio device is wired to (matches DSDT)
 static mut VIRT_IRQ_VECTOR: u32 = 0;   // vector the guest programmed in IOAPIC for VIRT_GSI
+static mut VIRT_INJ_OK: u32 = 0;       // virtio completion IRQs actually injected (diag)
+static mut VIRT_INJ_BLOCK: u32 = 0;    // virtio completion IRQs deferred/blocked (diag)
 
 /// Handle a virtio-mmio register access at offset `off` within the MMIO page. `is_write` +
 /// `size`/`val` for writes. Returns the value for reads. Mirrors the virtio-mmio v2 spec.
@@ -1126,8 +1128,17 @@ pub extern "C" fn _start() -> ! {
                 // Honor a pending VM-entry interrupt-info already set by the timer path.
                 if e::vcpu_vmread(slot, 0x4016) & (1u64<<31) == 0 {
                     e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | (vec as u64));
-                    unsafe { VIRT_IRQ_PENDING = 0; }
-                }
+                    unsafe { VIRT_IRQ_PENDING = 0; VIRT_INJ_OK = VIRT_INJ_OK.wrapping_add(1); }
+                } else { unsafe { VIRT_INJ_BLOCK = VIRT_INJ_BLOCK.wrapping_add(1); } }
+            } else { unsafe { VIRT_INJ_BLOCK = VIRT_INJ_BLOCK.wrapping_add(1); } }
+            // Periodic diagnostic (tag 0xBE50): pending/ok/blocked/injected + if/idt/vec.
+            if n % 6000 == 0 {
+                e::log(0xBE50u64 | ((unsafe { VIRT_IRQ_PENDING } as u64 & 0xffff) << 16));
+                e::log(0xBE51u64 | ((unsafe { VIRT_INJ_OK } as u64 & 0xffff) << 16));
+                e::log(0xBE52u64 | ((unsafe { VIRT_INJ_BLOCK } as u64 & 0xffff) << 16));
+                e::log(0xBE53u64 | ((vec as u64 & 0xffff) << 16));
+                e::log(0xBE54u64 | ((guest_if as u64) << 16));
+                e::log(0xBE55u64 | ((idt_ok as u64) << 16));
             }
         }
         unsafe { if KVMCLOCK_ON && (n % 8 == 0) { update_kvmclock(rgn_va, KVMCLOCK_GPA); } }
