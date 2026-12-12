@@ -437,6 +437,18 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
         }
         let src_base = DISK_VA + (sector as usize)*512;
         let dst_base = DISK_VA + (sector as usize)*512;
+        // DIAG: detect reads that go past the end of the disk image (would read 0xCC poison from
+        // adjacent memory). Disk byte length = DISK_SECTORS*512. Log the first out-of-range req.
+        {
+            let disk_bytes = (unsafe { DISK_SECTORS } as usize) * 512;
+            if sector as usize * 512 >= disk_bytes || (sector as usize)*512 + 0x400 > disk_bytes {
+                if VIRT_REQ_COUNT <= 400 {
+                    e::log(0xBE50u64 | (((VIRT_REQ_COUNT as u64) & 0xffff) << 16));
+                    e::log(0xBE51u64 | ((sector & 0xffff) << 16));
+                    e::log(0xBE52u64 | (((sector>>16)&0xffff) << 16));
+                }
+            }
+        }
         let mut off = 0usize;          // running byte offset into the disk image / payload
         statusp = 0;
         if hflags & 1 != 0 {
@@ -457,8 +469,17 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
                 let buf = rgn_va + ((addr as usize) & 0x0fff_ffff);
                 let n = len as usize;
                 if req_type == VIRTIO_BLK_T_IN {
+                    // BOUNDS-SAFE read: bytes within the disk image come from the backing region;
+                    // bytes past the end are ZERO. (Exec/readahead can read the last partial block
+                    // or a tail sector past the image; copying raw adjacent memory leaked 0xCC
+                    // poison into the page cache, which is why exec of /init failed ENOEXEC
+                    // while an in-bounds userspace pread succeeded.)
+                    let disk_bytes = (unsafe { DISK_SECTORS } as usize) * 512;
                     for i in 0..n {
-                        let by = core::ptr::read_volatile((src_base + off + i) as *const u8);
+                        let gpos = off + i;                 // byte offset into the disk from sector*512
+                        let by = if gpos < disk_bytes {
+                            core::ptr::read_volatile((src_base + gpos) as *const u8)
+                        } else { 0u8 };
                         core::ptr::write_volatile((buf + i) as *mut u8, by);
                     }
                     // DIAG: full byte-for-byte compare disk payload vs what landed in the guest
