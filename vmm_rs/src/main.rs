@@ -536,6 +536,14 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
             e::log(0xBE49u64 | ((((statusp>>32) & 0xffff)) << 16));
         }
         if statusp != 0 { core::ptr::write_volatile((rgn_va + ((statusp as usize) & 0x0fff_ffff)) as *mut u8, 0); }
+        // DIAG: for GET_ID log the used->len we report (FreeBSD may validate it) and verify the
+        // status byte we just wrote reads back 0.
+        if VIRT_REQ_COUNT <= 8 && req_type == 11 {
+            let sb = if statusp != 0 { core::ptr::read_volatile((rgn_va + ((statusp as usize) & 0x0fff_ffff)) as *const u8) } else { 0xee };
+            e::log(0xBE4Au64 | ((total_len as u64 & 0xffff) << 16)); // used len
+            e::log(0xBE4Bu64 | ((sb as u64 & 0xffff) << 16));        // status byte readback
+            e::log(0xBE4Cu64 | ((head as u64 & 0xffff) << 16));      // head id
+        }
         let used_slot = (gread(rgn_va, used+2, 2) as u16) as u64;
         gwrite(rgn_va, used + 4 + (used_slot % qnum as u64)*8, 4, head as u64);
         gwrite(rgn_va, used + 4 + (used_slot % qnum as u64)*8 + 4, 4, total_len as u64);
