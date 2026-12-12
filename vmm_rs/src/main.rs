@@ -392,82 +392,65 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
     while (VIRT_LAST_AVAIL as u16) != avail_idx {
         let slot = (VIRT_LAST_AVAIL as u64) % (qnum as u64);
         let head = gread(rgn_va, avail + 4 + slot*2, 2) as u16;
-        let mut d = head as u64;
-        let mut hdr: u64 = 0; let mut datap: u64 = 0; let mut datal: u32 = 0; let mut statusp: u64 = 0;
-        // Walk the descriptor chain and classify BY POSITION, not by the F_WRITE flag:
-        //   desc[0]            = request header (type@sector)  -- device READS it
-        //   desc[1..n-1]       = data buffer(s)                -- for a READ the device WRITES here
-        //                                                          (so F_WRITE/bit1 IS SET — a
-        //                                                          flag-based "not write = data"
-        //                                                          test misclassified it as status
-        //                                                          and copied ZERO bytes!)
-        //   desc[n-1]          = 1-byte status                 -- device WRITES 0 = OK
-        // Walk the WHOLE chain (up to 64 descriptors; a 2 MiB read via seg_max spans many).
-        let mut descs: [(u64,u32,u16); 64] = [(0,0,0); 64];
-        let mut cnt = 0usize;
-        loop {
-            let de = qdesc + d*16;
-            let addr = gread(rgn_va, de, 8);
-            let len  = gread(rgn_va, de+8, 4) as u32;
-            let flags= gread(rgn_va, de+12, 2) as u16;
-            let next = gread(rgn_va, de+14, 2) as u16;
-            if cnt < descs.len() { descs[cnt] = (addr, len, flags); cnt += 1; }
-            if flags & 1 == 0 { break; } // no F_NEXT -> end of chain
-            d = next as u64;
-        }
-        if cnt < 2 { VIRT_LAST_AVAIL = VIRT_LAST_AVAIL.wrapping_add(1); continue; }
-        let hdr = descs[0].0;
-        statusp = descs[cnt-1].0;
-        // Data descriptors are descs[1..cnt-1]; concatenate them (the device writes/reads the
-        // request payload across them in order). total_len is the sum.
+        let mut statusp: u64 = 0;
         let mut total_len: u32 = 0;
-        for k in 1..cnt-1 { total_len = total_len.saturating_add(descs[k].1); }
+        // STREAM the descriptor chain — no fixed array (a 2 MiB busybox read spans hundreds of
+        // 4 KiB descriptors; a bounded array truncated it -> ENOEXEC). The virtio-blk request is:
+        //   desc[0]            = header (type@0, sector@8)         -- device reads it
+        //   desc[1..n-2]       = data buffers (F_NEXT set)         -- device writes (READ) / reads (WRITE)
+        //   desc[n-1]          = 1-byte status (F_NEXT clear)      -- device writes 0
+        // The terminal descriptor is exactly the one WITHOUT F_NEXT.
+        let head_de = qdesc + head as u64 * 16;
+        let hdr    = gread(rgn_va, head_de, 8);
+        let hflags = gread(rgn_va, head_de+12, 2) as u16;
+        let hnext  = gread(rgn_va, head_de+14, 2) as u16;
         let req_type = gread(rgn_va, hdr, 4) as u32;
         let sector   = gread(rgn_va, hdr+8, 8);
-        datal = total_len; datap = if cnt >= 3 { descs[1].0 } else { 0 };
-        // DIAG: count + log the first few block requests so we can see whether GEOM is issuing
-        // reads (and of what type) or whether the queue never delivers any.
+        const VIRTIO_BLK_T_IN: u32 = 0;
+        const VIRTIO_BLK_T_OUT: u32 = 1;
         VIRT_REQ_COUNT = VIRT_REQ_COUNT.wrapping_add(1);
         if VIRT_REQ_COUNT <= 16 {
-            // Use 0xBE (shown by the kernel log filter; 0xBB is hidden).
             e::log(0xBE40u64 | (((VIRT_REQ_COUNT as u64) & 0xffff) << 16));
             e::log(0xBE41u64 | ((req_type as u64 & 0xffff) << 16));
             e::log(0xBE42u64 | ((sector & 0xffff) << 16));
-            e::log(0xBE43u64 | ((datal as u64 & 0xffff) << 16));   // data len
-            e::log(0xBE44u64 | (((cnt as u64) & 0xffff) << 16));   // descriptor count
-            e::log(0xBE45u64 | ((descs[1].2 as u64 & 0xffff) << 16)); // desc1 flags
-            e::log(0xBE46u64 | ((descs[cnt-1].2 as u64 & 0xffff) << 16)); // status flags
         }
-        const VIRTIO_BLK_T_IN: u32 = 0;
-        const VIRTIO_BLK_T_OUT: u32 = 1;
-        if req_type == VIRTIO_BLK_T_IN {
-            // READ: scatter the disk bytes across the data descriptors in order (a 2 MiB read
-            // spans many non-contiguous buffers; a single contiguous copy from datap corrupted
-            // everything past the first segment — busybox failed exec with ENOEXEC=-8).
-            let src_base = DISK_VA + (sector as usize)*512;
-            let mut off = 0usize;
-            for k in 1..cnt-1 {
-                let (addr, len, _fl) = descs[k];
-                let buf = rgn_va + ((addr as usize) & 0x0fff_ffff);
-                for i in 0..len as usize {
-                    let by = core::ptr::read_volatile((src_base + off + i) as *const u8);
-                    core::ptr::write_volatile((buf + i) as *mut u8, by);
+        let src_base = DISK_VA + (sector as usize)*512;
+        let dst_base = DISK_VA + (sector as usize)*512;
+        let mut off = 0usize;          // running byte offset into the disk image / payload
+        statusp = 0;
+        if hflags & 1 != 0 {
+            let mut cur = hnext as u64;
+            let mut guard = 0u32;
+            loop {
+                guard += 1; if guard > 65536 { break; }
+                let de = qdesc + cur*16;
+                let addr = gread(rgn_va, de, 8);
+                let len  = gread(rgn_va, de+8, 4) as u32;
+                let flags= gread(rgn_va, de+12, 2) as u16;
+                let next = gread(rgn_va, de+14, 2) as u16;
+                if flags & 1 == 0 {
+                    // Terminal descriptor = status byte.
+                    statusp = addr;
+                    break;
                 }
-                off += len as usize;
-            }
-        } else if req_type == VIRTIO_BLK_T_OUT {
-            let dst_base = DISK_VA + (sector as usize)*512;
-            let mut off = 0usize;
-            for k in 1..cnt-1 {
-                let (addr, len, _fl) = descs[k];
                 let buf = rgn_va + ((addr as usize) & 0x0fff_ffff);
-                for i in 0..len as usize {
-                    let by = core::ptr::read_volatile((buf + i) as *const u8);
-                    core::ptr::write_volatile((dst_base + off + i) as *mut u8, by);
+                let n = len as usize;
+                if req_type == VIRTIO_BLK_T_IN {
+                    for i in 0..n {
+                        let by = core::ptr::read_volatile((src_base + off + i) as *const u8);
+                        core::ptr::write_volatile((buf + i) as *mut u8, by);
+                    }
+                } else if req_type == VIRTIO_BLK_T_OUT {
+                    for i in 0..n {
+                        let by = core::ptr::read_volatile((buf + i) as *const u8);
+                        core::ptr::write_volatile((dst_base + off + i) as *mut u8, by);
+                    }
                 }
-                off += len as usize;
+                off += n;
+                cur = next as u64;
             }
         }
+        total_len = off as u32;
         if statusp != 0 { core::ptr::write_volatile((rgn_va + ((statusp as usize) & 0x0fff_ffff)) as *mut u8, 0); }
         let used_slot = (gread(rgn_va, used+2, 2) as u16) as u64;
         gwrite(rgn_va, used + 4 + (used_slot % qnum as u64)*8, 4, head as u64);
