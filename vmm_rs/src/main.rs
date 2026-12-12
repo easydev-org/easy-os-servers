@@ -422,12 +422,15 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
         // DIAG: count + log the first few block requests so we can see whether GEOM is issuing
         // reads (and of what type) or whether the queue never delivers any.
         VIRT_REQ_COUNT = VIRT_REQ_COUNT.wrapping_add(1);
-        if VIRT_REQ_COUNT <= 32 {
-            e::log(0xBB00u64 | (((VIRT_REQ_COUNT as u64) & 0xffff) << 16));
-            e::log(0xBB01u64 | ((req_type as u64 & 0xffff) << 16));
-            e::log(0xBB02u64 | ((sector & 0xffff) << 16));
-            e::log(0xBB03u64 | (((sector >> 16) & 0xffff) << 16));
-            e::log(0xBB04u64 | ((datal as u64 & 0xffff) << 16));
+        if VIRT_REQ_COUNT <= 16 {
+            // Use 0xBE (shown by the kernel log filter; 0xBB is hidden).
+            e::log(0xBE40u64 | (((VIRT_REQ_COUNT as u64) & 0xffff) << 16));
+            e::log(0xBE41u64 | ((req_type as u64 & 0xffff) << 16));
+            e::log(0xBE42u64 | ((sector & 0xffff) << 16));
+            e::log(0xBE43u64 | ((datal as u64 & 0xffff) << 16));   // data len
+            e::log(0xBE44u64 | (((cnt as u64) & 0xffff) << 16));   // descriptor count
+            e::log(0xBE45u64 | ((descs[1].2 as u64 & 0xffff) << 16)); // desc1 flags
+            e::log(0xBE46u64 | ((descs[cnt-1].2 as u64 & 0xffff) << 16)); // status flags
         }
         const VIRTIO_BLK_T_IN: u32 = 0;
         const VIRTIO_BLK_T_OUT: u32 = 1;
