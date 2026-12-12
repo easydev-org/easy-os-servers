@@ -1115,38 +1115,8 @@ pub extern "C" fn _start() -> ! {
         // Poll the virtio backing-page queue every exit: writes (queue addresses, avail idx, notify)
         // land in the RW backing page without trapping, so service them here each iteration.
         if unsafe { VIRT_BASE } != 0 { unsafe { virtio_process_queue(rgn_va); } }
-        // Virtio completion interrupt: if requests completed and the guest is ready (valid IDT,
-        // interrupts enabled, and it programmed a vector for our GSI in the IOAPIC), inject it.
-        // ENABLED FOR ALL GUESTS: the block queue services a request, then the guest's driver
-        // blocks in wait_for_completion until the used-ring is signalled by this interrupt. Without
-        // it Linux/FreeBSD/NetBSD all stall right after the first read.
-        if unsafe { VIRT_IRQ_PENDING } != 0 {
-            let guest_if = (e::vcpu_vmread(slot, 0x6820) & (1<<9)) != 0;
-            let idt_ok = e::vcpu_vmread(slot, 0x6818) != 0;
-            let vec = unsafe { VIRT_IRQ_VECTOR };
-            if guest_if && idt_ok && vec >= 0x20 && vec < 0xff {
-                // virtio completion takes PRIORITY over a timer tick set this exit: block
-                // delivery is what unblocks the driver's wait_for_completion. Clear whatever the
-                // timer path put in 0x4016 and install the block vector instead.
-                e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | (vec as u64));
-                unsafe {
-                    VIRT_IRQ_PENDING = 0;
-                    VIRT_INJ_OK = VIRT_INJ_OK.wrapping_add(1);
-                    if VIRT_INJ_OK <= 8 {
-                        e::log(0xBE60u64 | ((VIRT_INJ_OK as u64 & 0xffff) << 16));
-                        e::log(0xBE61u64 | ((vec as u64 & 0xffff) << 16));
-                    }
-                }
-            } else {
-                unsafe { VIRT_INJ_BLOCK = VIRT_INJ_BLOCK.wrapping_add(1); }
-                if unsafe { VIRT_INJ_BLOCK <= 8 } {
-                    e::log(0xBE62u64 | ((unsafe { VIRT_INJ_BLOCK } as u64 & 0xffff) << 16));
-                    e::log(0xBE63u64 | ((guest_if as u64) << 16));
-                    e::log(0xBE64u64 | ((idt_ok as u64) << 16));
-                    e::log(0xBE65u64 | ((vec as u64 & 0xffff) << 16));
-                }
-            }
-        }
+        // (Virtio completion IRQ is installed at the END of the match below, so the reason-52
+        // timer arm cannot overwrite it. See the "FINAL word" block after the match.)
         unsafe { if KVMCLOCK_ON && (n % 8 == 0) { update_kvmclock(rgn_va, KVMCLOCK_GPA); } }
         let _ = kc_tick; kc_tick = kc_tick.wrapping_add(1);
         if n % 2000 == 0 {
@@ -2111,6 +2081,20 @@ pub extern "C" fn _start() -> ! {
                 e::vcpu_vmwrite(slot, 0x681e, rip + ilen as u64);
             }
             _ => { e::log(0xDE98u64 | (((reason & 0xffff) as u64) << 16)); break; }
+        }
+        // FINAL word on the VM-entry interrupt-info field each iteration: if a virtio block
+        // request completed and is awaiting its completion IRQ, install it HERE — after the
+        // reason-52 arm may have set a timer vector — so the block completion is never overwritten
+        // (that overwrite was why the guest did one read then stalled: its driver's
+        // wait_for_completion never saw the used-ring notification).
+        if unsafe { VIRT_IRQ_PENDING } != 0 {
+            let gif = (e::vcpu_vmread(slot, 0x6820) & (1<<9)) != 0;
+            let idtok = e::vcpu_vmread(slot, 0x6818) != 0;
+            let bvec = unsafe { VIRT_IRQ_VECTOR };
+            if gif && idtok && bvec >= 0x20 && bvec < 0xff {
+                e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | (bvec as u64));
+                unsafe { VIRT_IRQ_PENDING = 0; VIRT_INJ_OK = VIRT_INJ_OK.wrapping_add(1); }
+            }
         }
     }
     // Dump the exit ring via log tags (RD=tag<<16|value scheme). Each snapshot is
