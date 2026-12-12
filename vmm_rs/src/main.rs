@@ -420,28 +420,29 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
         // DIAG: dump the FULL descriptor chain for the inode-table read (sector 0x88): each
         // desc addr/len/flags, so we can see whether there are multiple data descs and whether
         // the status descriptor is misdetected. Tags: BEx0=idx,BEx1=addrLo,BEx2=len,BEx3=flags.
-        if sector == 0x88 && VIRT_REQ_COUNT <= 200 {
+        if VIRT_REQ_COUNT <= 60 {
+            // For EVERY read request, log sector + data-buffer GPA + the dword at buf+0x80
+            // (inode-2 mode if this block is the inode table) + dword at buf+0xE8 (file_acl).
             let mut c2 = head as u64; let mut k = 0u32; let mut databuf = usize::MAX;
             loop {
                 if k > 8 { break; }
                 let de = qdesc + c2*16;
                 let a = gread(rgn_va, de, 8);
-                let l = gread(rgn_va, de+8, 4) as u32;
                 let fl= gread(rgn_va, de+12, 2) as u16;
                 let nx= gread(rgn_va, de+14, 2) as u16;
-                if k > 0 && (fl & 2) != 0 && (fl & 1) != 0 { databuf = (a as usize) & 0x0fff_ffff; }
-                e::log(0xBEF0u64 | (((k as u64) & 0xffff) << 16));
-                e::log(0xBEF1u64 | (((a & 0xffff) as u64) << 16));
-                e::log(0xBEF2u64 | ((l as u64 & 0xffff) << 16));
-                e::log(0xBEF3u64 | (((fl as u64) & 0xffff) << 16));
+                if k > 0 && (fl & 2) != 0 && (fl & 1) != 0 && databuf==usize::MAX { databuf = (a as usize) & 0x0fff_ffff; }
                 if fl & 1 == 0 { break; }
                 c2 = nx as u64; k += 1;
             }
-            // After the copy above, read file_acl offset (0xE8) from the data buffer we filled.
+            e::log(0xBF00u64 | (((VIRT_REQ_COUNT as u64) & 0xffff) << 16));
+            e::log(0xBF01u64 | ((sector & 0xffff) << 16));
+            e::log(0xBF02u64 | (((sector>>16)&0xffff) << 16));
             if databuf != usize::MAX {
-                let fv = core::ptr::read_volatile((rgn_va + databuf + 0xE8) as *const u32);
-                e::log(0xBEF4u64 | ((fv as u64 & 0xffff) << 16));
-                e::log(0xBEF5u64 | (((fv >> 16) as u64 & 0xffff) << 16));
+                e::log(0xBF03u64 | (((databuf as u64) & 0xffff) << 16));
+                let m0 = core::ptr::read_volatile((rgn_va + databuf + 0x80) as *const u32);
+                let fa = core::ptr::read_volatile((rgn_va + databuf + 0xE8) as *const u32);
+                e::log(0xBF04u64 | ((m0 as u64 & 0xffff) << 16));
+                e::log(0xBF05u64 | ((fa as u64 & 0xffff) << 16));
             }
         }
         let mut off = 0usize;          // running byte offset into the disk image / payload
