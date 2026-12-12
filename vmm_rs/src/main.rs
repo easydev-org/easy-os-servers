@@ -1125,20 +1125,26 @@ pub extern "C" fn _start() -> ! {
             let idt_ok = e::vcpu_vmread(slot, 0x6818) != 0;
             let vec = unsafe { VIRT_IRQ_VECTOR };
             if guest_if && idt_ok && vec >= 0x20 && vec < 0xff {
-                // Honor a pending VM-entry interrupt-info already set by the timer path.
-                if e::vcpu_vmread(slot, 0x4016) & (1u64<<31) == 0 {
-                    e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | (vec as u64));
-                    unsafe { VIRT_IRQ_PENDING = 0; VIRT_INJ_OK = VIRT_INJ_OK.wrapping_add(1); }
-                } else { unsafe { VIRT_INJ_BLOCK = VIRT_INJ_BLOCK.wrapping_add(1); } }
-            } else { unsafe { VIRT_INJ_BLOCK = VIRT_INJ_BLOCK.wrapping_add(1); } }
-            // Periodic diagnostic (tag 0xBE50): pending/ok/blocked/injected + if/idt/vec.
-            if n % 6000 == 0 {
-                e::log(0xBE50u64 | ((unsafe { VIRT_IRQ_PENDING } as u64 & 0xffff) << 16));
-                e::log(0xBE51u64 | ((unsafe { VIRT_INJ_OK } as u64 & 0xffff) << 16));
-                e::log(0xBE52u64 | ((unsafe { VIRT_INJ_BLOCK } as u64 & 0xffff) << 16));
-                e::log(0xBE53u64 | ((vec as u64 & 0xffff) << 16));
-                e::log(0xBE54u64 | ((guest_if as u64) << 16));
-                e::log(0xBE55u64 | ((idt_ok as u64) << 16));
+                // virtio completion takes PRIORITY over a timer tick set this exit: block
+                // delivery is what unblocks the driver's wait_for_completion. Clear whatever the
+                // timer path put in 0x4016 and install the block vector instead.
+                e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | (vec as u64));
+                unsafe {
+                    VIRT_IRQ_PENDING = 0;
+                    VIRT_INJ_OK = VIRT_INJ_OK.wrapping_add(1);
+                    if VIRT_INJ_OK <= 8 {
+                        e::log(0xBE60u64 | ((VIRT_INJ_OK as u64 & 0xffff) << 16));
+                        e::log(0xBE61u64 | ((vec as u64 & 0xffff) << 16));
+                    }
+                }
+            } else {
+                unsafe { VIRT_INJ_BLOCK = VIRT_INJ_BLOCK.wrapping_add(1); }
+                if unsafe { VIRT_INJ_BLOCK <= 8 } {
+                    e::log(0xBE62u64 | ((unsafe { VIRT_INJ_BLOCK } as u64 & 0xffff) << 16));
+                    e::log(0xBE63u64 | ((guest_if as u64) << 16));
+                    e::log(0xBE64u64 | ((idt_ok as u64) << 16));
+                    e::log(0xBE65u64 | ((vec as u64 & 0xffff) << 16));
+                }
             }
         }
         unsafe { if KVMCLOCK_ON && (n % 8 == 0) { update_kvmclock(rgn_va, KVMCLOCK_GPA); } }
