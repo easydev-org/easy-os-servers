@@ -546,11 +546,11 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
                 let db = rgn_va + ((a as usize) & 0x0fff_ffff);
                 let g32 = |o: usize| core::ptr::read_volatile((db+o) as *const u32);
                 let g16 = |o: usize| core::ptr::read_volatile((db+o) as *const u16);
-                e::log(0xBE95u64 | ((g32(0)&0xffff)<<16));           // magic
-                e::log(0xBE96u64 | ((g16(0x10)&0xffff)<<16));        // e_type
-                e::log(0xBE97u64 | ((g16(0x12)&0xffff)<<16));        // e_machine
-                e::log(0xBE98u64 | ((g16(0x36)&0xffff)<<16));        // e_phentsize
-                e::log(0xBE99u64 | ((g16(0x38)&0xffff)<<16));        // e_phnum
+                e::log(0xBE95u64 | (((g32(0) as u64) & 0xffff)<<16));     // magic
+                e::log(0xBE96u64 | (((g16(0x10) as u64) & 0xffff)<<16));  // e_type
+                e::log(0xBE97u64 | (((g16(0x12) as u64) & 0xffff)<<16));  // e_machine
+                e::log(0xBE98u64 | (((g16(0x36) as u64) & 0xffff)<<16));  // e_phentsize
+                e::log(0xBE99u64 | (((g16(0x38) as u64) & 0xffff)<<16));  // e_phnum
             }
         }
         // DIAG: for GET_ID, log statusp (should be nonzero) and the status byte we write.
