@@ -1191,22 +1191,27 @@ pub extern "C" fn _start() -> ! {
                 if elapsed < initv {
                     wr(0x390, (initv - elapsed) as u32);
                 } else {
+                    // ALWAYS re-arm (treat one-shot and periodic alike). FreeBSD/Fx programs the
+                    // LAPIC timer and, after it expires, re-writes init-count 0x380 with the SAME
+                    // value; since writes land natively in the backing page we can't see them, so
+                    // `init != lapic_init_seen` stays false and the base never resets — leaving the
+                    // count stuck at 0 and no further interrupts (dead callout wheel → mount root
+                    // stalls). By re-arming every period we keep a live tick regardless, which is
+                    // what a periodic callout needs.
                     let periods = if periodic { elapsed / initv } else { 1 };
-                    if periodic {
-                        lapic_base_tsc = lapic_base_tsc
-                            .wrapping_add(((periods * initv) as u128 * host_tsc_hz as u128 / lapic_bus_hz as u128) as u64);
-                        let rem = (now.wrapping_sub(lapic_base_tsc) as u128 * lapic_bus_hz as u128 / host_tsc_hz as u128) as u64;
-                        wr(0x390, if rem < initv { (initv - rem) as u32 } else { init as u32 });
-                    } else {
-                        wr(0x390, 0);
-                    }
+                    let adv = ((periods * initv) as u128 * host_tsc_hz as u128 / lapic_bus_hz as u128) as u64;
+                    lapic_base_tsc = lapic_base_tsc.wrapping_add(adv);
+                    let rem = (now.wrapping_sub(lapic_base_tsc) as u128 * lapic_bus_hz as u128 / host_tsc_hz as u128) as u64;
+                    wr(0x390, if rem < initv { (initv - rem) as u32 } else { init as u32 });
                     let svr = rd(0xF0);
                     let vec = (lvt & 0xff) as u64;
                     let guest_if = (e::vcpu_vmread(slot, 0x6820) & (1<<9)) != 0;
                     let idt_ok = e::vcpu_vmread(slot, 0x6818) != 0;
+                    // Fire once per elapsed period (both modes) so a dead one-shot that relies on
+                    // re-arm still ticks.
                     let should_fire = !masked && (svr & (1 << 8)) != 0 && guest_if && idt_ok
                         && vec >= 0x20 && vec < 0xff
-                        && (periodic || lapic_fired == 0);
+                        && (periods as u32) != lapic_fired;
                     if should_fire {
                         e::vcpu_vmwrite(slot, 0x4016, 0x8000_0000u64 | vec);
                         lapic_fired = periods as u32;
