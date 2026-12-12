@@ -414,23 +414,25 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
             e::log(0xBE41u64 | ((req_type as u64 & 0xffff) << 16));
             e::log(0xBE42u64 | ((sector & 0xffff) << 16));
             e::log(0xBE43u64 | (((hflags as u64) & 0xffff) << 16));
-            // For GET_ID: dump the full desc chain (addr/len/flags) to see its layout.
-            if req_type == 11 {
+            // DIAG: dump the FULL descriptor chain (addr/len/flags) for the first reads so we
+            // can see INDIRECT descriptors (flags bit2 = 0x4) and multi-data-desc requests.
+            if req_type == 0 && VIRT_REQ_COUNT <= 40 {
                 let mut c2 = head as u64; let mut k = 0u32;
                 loop {
-                    if k > 6 { break; }
+                    if k > 12 { break; }
                     let de = qdesc + c2*16;
                     let a = gread(rgn_va, de, 8);
                     let l = gread(rgn_va, de+8, 4) as u32;
                     let fl= gread(rgn_va, de+12, 2) as u16;
                     let nx= gread(rgn_va, de+14, 2) as u16;
                     e::log(0xBE44u64 | (((k as u64) & 0xffff) << 16));
-                    e::log(0xBE45u64 | (((a & 0xffff) as u64) << 16));
+                    e::log(0xBE45u64 | ((a & 0xffff) << 16));
                     e::log(0xBE46u64 | ((l as u64 & 0xffff) << 16));
-                    e::log(0xBE47u64 | (((fl as u64) & 0xffff) << 16));
+                    e::log(0xBE47u64 | (((fl as u64) & 0xffff) << 16)); // flags incl F_INDIRECT=0x4
                     if fl & 1 == 0 { break; }
                     c2 = nx as u64; k += 1;
                 }
+                e::log(0xBE4Fu64 | (((VIRT_REQ_COUNT as u64) & 0xffff) << 16)); // chain-end marker
             }
         }
         let src_base = DISK_VA + (sector as usize)*512;
