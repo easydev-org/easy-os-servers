@@ -409,10 +409,11 @@ unsafe fn virtio_process_queue(rgn_va: usize) {
         const VIRTIO_BLK_T_IN: u32 = 0;
         const VIRTIO_BLK_T_OUT: u32 = 1;
         VIRT_REQ_COUNT = VIRT_REQ_COUNT.wrapping_add(1);
-        if VIRT_REQ_COUNT <= 16 {
+        if VIRT_REQ_COUNT <= 200 {
             e::log(0xBE40u64 | (((VIRT_REQ_COUNT as u64) & 0xffff) << 16));
             e::log(0xBE41u64 | ((req_type as u64 & 0xffff) << 16));
             e::log(0xBE42u64 | ((sector & 0xffff) << 16));
+            e::log(0xBE43u64 | ((hflags & 0xffff) << 16)); // header desc flags (F_INDIRECT=0x4?)
         }
         let src_base = DISK_VA + (sector as usize)*512;
         let dst_base = DISK_VA + (sector as usize)*512;
